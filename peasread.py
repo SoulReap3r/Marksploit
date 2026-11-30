@@ -143,10 +143,14 @@ def colors_of(segs):
     return out
 
 
+ATTACK_IDS = re.compile(r'\s*\(T\d{4}(?:\.\d{3})?(?:\s*,\s*T\d{4}(?:\.\d{3})?)*\)')
+
+
 def clean_title(s):
     s = strip_ansi(s)
     for c in BOX_CHARS:
         s = s.replace(c, '')
+    s = ATTACK_IDS.sub('', s)        # winPEAS stuffs MITRE ATT&CK id blobs in titles - noise in the path
     return s.strip() or '(untitled)'
 
 

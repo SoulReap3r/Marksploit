@@ -105,6 +105,12 @@ def test_html_escapes_and_blocks_js_links(tmp_path):
     assert 'googleapis' not in page and 'bootstrapcdn' not in page   # offline
 
 
+def test_attack_ids_stripped_from_titles_but_cve_kept():
+    assert P.clean_title('╔═╣ System Information (T1082,T1068,T1003.001)') == 'System Information'
+    assert P.clean_title('╔═╣ Print Spooler LPE (CVE-2022-38028 / GooseEgg) (T1068)') == \
+        'Print Spooler LPE (CVE-2022-38028 / GooseEgg)'
+
+
 def test_cli_writes_three_reports(tmp_path):
     cap = _write(tmp_path, 'wp.txt', BOX.encode('utf-16'))
     assert P.main([cap, '-q']) == 0
