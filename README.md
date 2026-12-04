@@ -6,11 +6,30 @@ offline HTML report. Single file, Python stdlib only - works on exam Kali with n
 ```bash
 peasread wp.txt              # triage on screen + wp.clean.txt / wp.json / wp.html
 peasread wp.txt -o ~/loot    # write the reports somewhere else
-peasread wp.txt --top 60     # show more [RED] findings on screen
+peasread wp.txt --top 60     # also print 60 [RED] lines on screen
 ```
 
-Tags: `[95%]` = PEAS red-on-yellow ("95% a privesc vector"), `[RED]` = "take a look".
-`grep -F '[95%]' wp.clean.txt` gives you the top vectors in one line.
+## What you get on screen
+
+1. **CHECK THESE FIRST** - the usual ways up, read out of the right sections, each with
+   the next command. Linux: sudo rules, your groups (docker, lxd, disk, adm, shadow, sudo),
+   SUID binaries on GTFOBins or outside system paths, file capabilities, writable files
+   outside your home, non-default cron jobs, readable SSH keys, passwords in history and
+   configs, NFS no_root_squash, localhost-only services, files someone put in /opt or /home,
+   and other users who sit in a root-equivalent group. Windows: token privileges,
+   AlwaysInstallElevated, AutoLogon, unquoted and modifiable services, writable service
+   files, DLL hijack folders, PowerShell history, stored credentials.
+   These rules read the text, so they work on captures with no colours.
+2. **Kernel / CVE checks** - one line, listed last. Version matches are the last resort.
+3. **Other lines PEAS marked 95%** that no rule used.
+4. **[RED] lines counted per section.** PEAS colours any line with a red word in it, so
+   the raw list is hundreds of lines. Read them with `grep -F '[RED]' wp.clean.txt`.
+
+Tags in the reports: `[95%]` = PEAS red-on-yellow, `[RED]` = "take a look".
+
+Limits: the Linux rules were checked against one real linPEAS capture and synthetic ones.
+The Windows rules use marker strings taken from the winPEAS binary and are tested on
+synthetic output only. A lead is a place to look, not proof.
 
 ## Why not the official parsers
 
