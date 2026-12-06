@@ -854,7 +854,11 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
             print(f"  {line}", flush=True)
     if result.cred_enum:
         for label, lines in result.cred_enum:
-            _section(("LOOT: " if ("SAM" in label or "LSA" in label) else "") + label, f"{len(lines)} lines")
+            loot = "SAM" in label or "LSA" in label or "GPP" in label or "hash" in label.lower()
+            title = ("LOOT: " if loot else "") + label.upper()
+            sub = ("crack or pass these" if loot else
+                   "with the cred that worked" if "share" in label.lower() else f"{len(lines)} lines")
+            _section(title, sub)
             for ln in lines[:60]:
                 print(f"  {hl_hash(ln)}", flush=True)
 
