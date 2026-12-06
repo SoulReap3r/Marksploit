@@ -163,6 +163,7 @@ PORT_HINTS = {
     5432:"postgres: psql -h {ip} -U postgres",
     5900:"VNC: vncviewer {ip}  (often no/weak auth)",
     5985:"WinRM: nxc winrm {ip}; evil-winrm -i {ip} -u {user} -p {pass}",
+    47001:"WinRM's second HTTPAPI listener — not a web app, gobuster finds nothing: use 5985/5986",
     5986:"WinRM/TLS: nxc winrm {ip}; evil-winrm -i {ip} -u {user} -p {pass} -S  (ignore cert)",
     6379:"redis: redis-cli -h {ip}  (often unauth); try CONFIG GET dir / module load",
     8080:web_hint(8080, note="Tomcat? /manager, default creds"),
@@ -640,9 +641,14 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
     print(f"\n\n{_SEP}", flush=True)
 
     if result.target_info:
+        # Host identity. The text is what the SMB (or the first protocol that
+        # answered) banner said: OS, build, hostname, domain, signing. Printed
+        # in the CME row shape it looked like one SMB result with nothing to
+        # match it for the other ports, which it never was.
         dc_flag = " [DC]" if result.is_dc else ""
-        bp = result.target_info_proto or "smb"
-        print_cme(bp.upper(), ip, PROTOCOL_PORTS.get(bp, 445), host, "[*]", result.target_info + dc_flag)
+        bp = (result.target_info_proto or "smb").upper()
+        print(f"  {CYAN}[*]{RESET} {BOLD}{host}{RESET}  {ip}  {result.target_info}{dc_flag}"
+              f"   {DIM}(host identity, from the {bp} banner){RESET}", flush=True)
         print(_SEP, flush=True)          # rule under the banner — boxes the host
     print(flush=True)
 
