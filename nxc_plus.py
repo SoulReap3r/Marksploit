@@ -933,7 +933,7 @@ class NxcPlus:
                  workers, target_workers, quiet, verbose, debug, no_port_probe, extra_hash,
                  spray, spray_delay, auto_enum, timeout_skip, deleg=True,
                  domain=None,
-                 nmap=True, nmap_full=False, nmap_top=1000, nmap_rate=5000,
+                 nmap=True, nmap_full=True, nmap_top=1000, nmap_rate=5000,
                  nmap_timeout=300, nmap_portlist=""):
         self.nmap_portlist = nmap_portlist
         self.nmap         = nmap
@@ -1146,8 +1146,8 @@ class NxcPlus:
         return out
 
     def _nmap_scan(self, ip: str) -> list[tuple[int, str, str]]:
-        """Service scan. Default: fast top-ports with -sV. --full: all 65535
-        in two stages (find open fast, then -sV only those)."""
+        """Service scan. Default: all 65535 TCP ports in two stages (find the
+        open ones fast, then -sV only those). --quick: nmap's top ports only."""
         if self.nmap_portlist:
             # --ports: service-scan exactly the ports asked for
             c = ["nmap", "-Pn", "--open", "-sV", "-p", self.nmap_portlist, "-T4", ip, "-oG", "-"]
@@ -2551,10 +2551,12 @@ def parse_args() -> argparse.Namespace:
     recon.add_argument("--ports", nargs="+", metavar="PORT",
         help="Service-scan only these ports: 80,21  or  80 21  or  4505-4506. "
              "(-p is the password, so ports use --ports.)")
-    recon.add_argument("--full", action="store_true",
-        help="Scan all 65535 TCP ports (two-stage). Default scans the top ports only.")
+    recon.add_argument("--quick", action="store_true",
+        help="Scan only nmap's top ports (see --nmap-top) instead of all 65535. "
+             "Faster, and it misses things: the default is the full two-stage scan.")
+    recon.add_argument("--full", action="store_true", help=argparse.SUPPRESS)   # now the default
     recon.add_argument("--nmap-top", type=int, default=1000, metavar="N",
-        help="Top-N TCP ports for the default (non --full) scan. Default: 1000.")
+        help="Top-N TCP ports for --quick. Default: 1000.")
     recon.add_argument("--nmap-rate", type=int, default=5000, metavar="N",
         help="nmap --min-rate. Default: 5000.")
     recon.add_argument("--nmap-timeout", type=int, default=300, metavar="SEC",
@@ -2648,7 +2650,7 @@ def main() -> int:
             spray=args.spray, spray_delay=args.spray_delay,
             auto_enum=not args.no_enum, timeout_skip=args.timeout_skip,
             deleg=not args.no_deleg, domain=args.domain,
-            nmap=not args.no_nmap, nmap_full=args.full,
+            nmap=not args.no_nmap, nmap_full=not args.quick,
             nmap_top=args.nmap_top, nmap_rate=args.nmap_rate,
             nmap_timeout=args.nmap_timeout,
             nmap_portlist=portlist,
