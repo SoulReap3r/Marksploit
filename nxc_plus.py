@@ -75,10 +75,11 @@ class Tee:
 
 
 # ─── Colors ────────────────────────────────────────────────────────────
-RED = GREEN = YELLOW = BLUE = CYAN = ORANGE = BOLD = DIM = RESET = ""
+RED = GREEN = YELLOW = BLUE = CYAN = ORANGE = MAGENTA = BOLD = DIM = RESET = ""
 _COLOR_CODES = {
     "RED": "\033[91m", "GREEN": "\033[92m", "YELLOW": "\033[93m",
     "BLUE": "\033[94m", "CYAN": "\033[96m", "ORANGE": "\033[38;5;208m",
+    "MAGENTA": "\033[95m",
     "BOLD": "\033[1m", "DIM": "\033[2m",   "RESET": "\033[0m",
 }
 
@@ -388,12 +389,24 @@ def q(v: str|None) -> str:
     return shlex.quote(str(v))
 
 
+def _nxc_noise(text: str) -> str | None:
+    """nxc wrote something about itself instead of a result. Returns a short
+    reason, or None when stderr looks like real per-credential output.
+    - usage text: a flag that protocol does not take
+    - a Python traceback: nxc crashed (seen: FileExistsError from a race in
+      its --log file creation when several nxc start at once)"""
+    t = (text or "").lstrip()
+    head = t[:400].lower()
+    if head.startswith("usage: nxc") or "error: unrecognized arguments" in head or "error: argument" in head:
+        return "nxc printed its usage (a flag this protocol does not take)"
+    if "traceback (most recent call last)" in t.lower():
+        last = [ln.strip() for ln in t.strip().splitlines() if ln.strip()][-1]
+        return f"nxc crashed: {last[:90]}"
+    return None
+
+
 def _is_nxc_usage(text: str) -> bool:
-    """nxc printed its argument usage instead of running: a bad flag for that
-    protocol, not a credential result."""
-    head = (text or "").lstrip()[:400].lower()
-    return head.startswith("usage: nxc") or "error: unrecognized arguments" in head \
-        or "error: argument" in head
+    return _nxc_noise(text) is not None
 
 
 # ─── Honest privilege label ────────────────────────────────────────────
@@ -437,16 +450,19 @@ def privilege_label(is_guest: bool, is_admin: bool,
     proto = (protocol or "").lower()
     if is_guest:
         return (YELLOW, "[guest]")
+    # A shell or an admin hit is purple: the thing to act on. Plain valid
+    # users stay green, and green had come to mean nothing much.
     if is_admin and proto == "ssh":
-        return (GREEN + BOLD, f"[{_ssh_pwn3d_label(raw)}]")
+        lbl = _ssh_pwn3d_label(raw)
+        return ((YELLOW if "unconfirmed" in lbl else MAGENTA + BOLD), f"[{lbl}]")
     if is_admin and proto in SHELL_PWN3D:
-        return (GREEN + BOLD, f"[{SHELL_PWN3D[proto]}]")
+        return (MAGENTA + BOLD, f"[{SHELL_PWN3D[proto]}]")
     if is_admin and is_dc and not local_auth and proto in ADMIN_PWN3D:
         return (RED + BOLD, "[DOMAIN ADMIN · admin on the DC]")
     if is_admin and proto == "mssql":
-        return (GREEN + BOLD, "[SYSADMIN · on the SQL instance]")
+        return (MAGENTA + BOLD, "[SYSADMIN · on the SQL instance]")
     if is_admin:
-        return (GREEN + BOLD, "[LOCAL ADMIN]")
+        return (MAGENTA + BOLD, "[LOCAL ADMIN]")
     return (GREEN, "[valid local user]" if local_auth else "[valid user]")
 
 
@@ -1370,10 +1386,10 @@ class NxcPlus:
                     lines.append((marker, msg))
 
             if stderr and not stdout:
-                if _is_nxc_usage(stderr):
-                    lines.append(("[!]", f"nxc rejected the {proto} command line "
-                                         f"(printed its usage) — not a failed login: "
-                                         f"{' '.join(cmd[:3])} ..."))
+                noise = _nxc_noise(stderr)
+                if noise:
+                    lines.append(("[!]", f"{noise} — on {proto}, not a failed login; "
+                                         f"re-run: {' '.join(cmd[:3])} ..."))
                 else:
                     for raw in stderr.split("\n"):
                         if raw.strip(): lines.append(("[-]", raw.strip()))
@@ -2068,6 +2084,15 @@ class NxcPlus:
                               "DCs hunt SYSVOL GPP creds  (--no-enum to skip)")
         if self.timeout_skip:
             print_info("[*]", "timeout-skip: enabled — dead hosts skipped quickly")
+        # nxc creates --log with open(path, "x") behind an exists-check. With
+        # fifteen nxc starting together, two can pass the check and the second
+        # dies with FileExistsError. Create the file first; they all append.
+        try:
+            if self.log_file and not os.path.isfile(self.log_file):
+                with open(self.log_file, "a", encoding="utf-8") as fh:
+                    fh.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]> nxc_plus run\n\n")
+        except OSError:
+            pass
         print_info("[*]", f"nxc log: {self.log_file}")
         if self.creds_file:   print_info("[*]", f"creds output:  {self.creds_file}")
         if self.save_file:    print_info("[*]", f"saving output: {self.save_file}")
@@ -2514,7 +2539,7 @@ class NxcPlus:
 
         if has_files:
             print()
-            print(f"  {DIM}key:{RESET} {GREEN}[+]{RESET} login worked   {GREEN}{BOLD}bold{RESET} shell or admin   "
+            print(f"  {DIM}key:{RESET} {GREEN}[+]{RESET} login worked   {MAGENTA}{BOLD}purple{RESET} shell or admin   {RED}{BOLD}red{RESET} domain admin   "
                   f"{ORANGE}# orange{RESET} something to run   {YELLOW}#{RESET} look at this   {DIM}dim = detail{RESET}", flush=True)
             print(flush=True)
             print_info("[*]", "output files", indent=1)
