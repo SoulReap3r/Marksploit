@@ -644,6 +644,12 @@ def build_suggestion_blocks(result: TargetResult, extra_hash: str|None
         try: return (ALL_PROTOCOLS.index(s.protocol), int(s.local_auth))
         except ValueError: return (len(ALL_PROTOCOLS), int(s.local_auth))
 
+    # SMB and WMI settle the admin question for real; when they said "plain
+    # user" the ssh "admin or not?" step has already been answered.
+    not_admin = {s.user.lower() for s in result.successes
+                 if s.protocol in ("smb", "wmi") and s.user and not s.is_admin}
+    not_admin -= {s.user.lower() for s in result.successes
+                  if s.protocol in ("smb", "wmi") and s.user and s.is_admin}
     seen: set[tuple[str,AuthType]] = set()
     blocks: list[tuple[str,list[tuple[str,str]]]] = []
     for s in sorted(result.successes, key=sort_key):
@@ -653,6 +659,8 @@ def build_suggestion_blocks(result: TargetResult, extra_hash: str|None
         try:
             entries = build_suggestions(s, ip=ip, hostname=result.hostname,
                                         is_dc=result.is_dc, extra_hash=extra_hash)
+            if s.user and s.user.lower() in not_admin:
+                entries = [e for e in entries if not e[0].startswith("admin or not?")]
         except Exception as exc:
             entries = [("error", f"# builder failed: {exc}")]
         if entries:
