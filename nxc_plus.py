@@ -282,15 +282,27 @@ def parse_nxc_line(line: str) -> tuple[str|None,str]:
             return m, line[idx+4:].strip()
     return None, line.strip()
 
+_SUCCESS_FLAG = re.compile(r"\s*\((pwn3d!?|guest|admin[^()]*)\)", re.I)
+
 def parse_success_message(msg: str) -> tuple[str,str,str,bool,bool]:
     cleaned = msg.strip()
     is_admin = is_guest = False
-    m = re.search(r"\s*\(([^()]*)\)\s*$", cleaned)
+    # The flag is not always last. nxc ssh on Windows prints
+    #   user:pass (Pwn3d!) with UAC - Windows - Shell access!
+    # and the old end-anchored match missed it, so the one protocol that had
+    # just proven admin rights was shown as a plain valid user.
+    # nxc ssh appends its shell verdict after the secret, flag or not:
+    #   user:pass Linux - Shell access!     user:pass Network Devices
+    # Without stripping it the secret came out as "pass Linux - Shell access!".
+    cleaned = re.sub(r"\s*(with UAC - )?(Windows|Linux|Network Devices)( - Shell access!)?\s*$",
+                     "", cleaned)
+    m = _SUCCESS_FLAG.search(cleaned)
     if m:
         flag = m.group(1).lower()
         if   "guest" in flag:                 is_guest = True
         elif "pwn3d" in flag or "adm" in flag: is_admin = True
         cleaned = cleaned[:m.start()].rstrip()
+    cleaned = re.sub(r"\s*\([^()]*\)\s*$", "", cleaned).rstrip()   # e.g. (keyfile: ...)
     if not cleaned or ":" not in cleaned:
         return "", cleaned, "", is_admin, is_guest
     head, secret = cleaned.split(":", 1)
@@ -364,13 +376,25 @@ ADMIN_PWN3D = {"smb", "wmi", "mssql"}
 SHELL_PWN3D = {
     "winrm": "SHELL — WinRM login (Remote Management Users, or admin)",
     "rdp":   "SHELL — RDP login (Remote Desktop Users, or admin)",
-    "ssh":   "SHELL — SSH login with root or sudo",
 }
+
+
+def _ssh_pwn3d_label(raw: str) -> str:
+    """nxc ssh decides Pwn3d from `id; sudo -ln` on Linux (root, or sudo ALL
+    without a password) and from `whoami /priv` on Windows: SeDebugPrivilege
+    is an elevated admin shell, SeUndockPrivilege alone is an Administrators
+    member whose shell is UAC-filtered, which nxc prints as 'with UAC'."""
+    low = (raw or "").lower()
+    if "with uac" in low:
+        return "ADMIN GROUP — UAC-filtered SSH shell: elevate first (UAC bypass / runas) before SAM, LSA or psexec"
+    if "windows" in low:
+        return "ADMIN — elevated SSH shell on Windows"
+    return "ROOT — SSH shell as root, or sudo ALL without a password"
 
 
 def privilege_label(is_guest: bool, is_admin: bool,
                     is_dc: bool, local_auth: bool,
-                    protocol: str = "smb") -> tuple[str, str]:
+                    protocol: str = "smb", raw: str = "") -> tuple[str, str]:
     """Qualifier shown next to a successful login, kept honest:
     Pwn3d on smb/wmi/mssql is administrative access, and on a DC with a domain
     cred that is Domain Admin; Pwn3d on winrm/rdp/ssh is an interactive shell,
@@ -379,6 +403,8 @@ def privilege_label(is_guest: bool, is_admin: bool,
     proto = (protocol or "").lower()
     if is_guest:
         return (YELLOW, "[guest]")
+    if is_admin and proto == "ssh":
+        return (GREEN + BOLD, f"[{_ssh_pwn3d_label(raw)}]")
     if is_admin and proto in SHELL_PWN3D:
         return (GREEN + BOLD, f"[{SHELL_PWN3D[proto]}]")
     if is_admin and is_dc and not local_auth and proto in ADMIN_PWN3D:
@@ -699,7 +725,7 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
             tag   = f"{s.protocol.upper()}/{scope}/{auth}"
             col, label = privilege_label(s.is_guest, s.is_admin,
                                          result.is_dc, scope == "local",
-                                         s.protocol)
+                                         s.protocol, s.raw_message)
             qual = f"  {col}{label}{RESET}"
             iprint("[+]", f"{s.raw_message}   [{tag}]{qual}")
         print(flush=True)
