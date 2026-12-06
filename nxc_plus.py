@@ -416,9 +416,12 @@ def _is_nxc_usage(text: str) -> bool:
 # groups grant to accounts that are NOT administrators. Calling all of them
 # "LOCAL ADMIN" claimed a privilege the output never showed.
 ADMIN_PWN3D = {"smb", "wmi", "mssql"}
-SHELL_PWN3D = {
-    "winrm": "SHELL · Remote Management Users, or admin",
-    "rdp":   "SHELL · Remote Desktop Users, or admin",
+# Purple means "you get a shell": that is what you act on, admin or not.
+# Any winrm or rdp login is a shell; an ssh login is a shell unless nxc said
+# otherwise ("Network Devices" = logged in, no usable shell).
+SHELL_PROTOS = {
+    "winrm": "SHELL · user, via Remote Management Users (or admin)",
+    "rdp":   "SHELL · RDP login",
 }
 
 
@@ -435,8 +438,8 @@ def _ssh_pwn3d_label(raw: str) -> str:
         # already said the account is not an admin.
         return "SHELL · admin? unconfirmed, nxc guessed from SeUndockPrivilege — run whoami /groups"
     if "windows" in low:
-        return "ADMIN · elevated shell"
-    return "ROOT · root, or sudo ALL without a password"
+        return "SHELL · ADMIN, elevated"
+    return "SHELL · ROOT, or sudo ALL without a password"
 
 
 def privilege_label(is_guest: bool, is_admin: bool,
@@ -452,11 +455,15 @@ def privilege_label(is_guest: bool, is_admin: bool,
         return (YELLOW, "[guest]")
     # A shell or an admin hit is purple: the thing to act on. Plain valid
     # users stay green, and green had come to mean nothing much.
-    if is_admin and proto == "ssh":
-        lbl = _ssh_pwn3d_label(raw)
-        return ((YELLOW if "unconfirmed" in lbl else MAGENTA + BOLD), f"[{lbl}]")
-    if is_admin and proto in SHELL_PWN3D:
-        return (MAGENTA + BOLD, f"[{SHELL_PWN3D[proto]}]")
+    if proto == "ssh":
+        if is_admin:
+            lbl = _ssh_pwn3d_label(raw)
+            return ((YELLOW if "unconfirmed" in lbl else MAGENTA + BOLD), f"[{lbl}]")
+        if "network devices" in (raw or "").lower():
+            return (GREEN, "[valid user · logged in, no usable shell]")
+        return (MAGENTA + BOLD, "[SHELL · user]")
+    if proto in SHELL_PROTOS:
+        return (MAGENTA + BOLD, f"[{SHELL_PROTOS[proto]}]")
     if is_admin and is_dc and not local_auth and proto in ADMIN_PWN3D:
         return (RED + BOLD, "[DOMAIN ADMIN · admin on the DC]")
     if is_admin and proto == "mssql":
@@ -861,7 +868,7 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
             label = label.strip("[]")
             if (s.protocol == "ssh" and s.is_admin and "with uac" in (s.raw_message or "").lower()
                     and s.user and verdict_by_user.get(s.user.lower()) is False):
-                col, label = GREEN, "SHELL · not admin: SMB and WMI say plain user; ignore nxc's UAC guess"
+                col, label = MAGENTA + BOLD, "SHELL · user, not admin (SMB and WMI agree; ignore nxc's UAC guess)"
             auth = s.auth_type.value if s.auth_type != AuthType.PASSWORD else ""
             if auth: who += f"  ({auth})"
             rows.append((s.protocol.upper(), PROTOCOL_PORTS.get(s.protocol, 0), who, col, label, s.raw_message))
@@ -2547,7 +2554,7 @@ class NxcPlus:
 
         if has_files:
             print()
-            print(f"  {DIM}key:{RESET} {GREEN}[+]{RESET} login worked   {MAGENTA}{BOLD}purple{RESET} shell or admin   {RED}{BOLD}red{RESET} domain admin   "
+            print(f"  {DIM}key:{RESET} {GREEN}[+]{RESET} login worked   {MAGENTA}{BOLD}purple{RESET} you get a shell (or admin)   {RED}{BOLD}red{RESET} domain admin   "
                   f"{ORANGE}# orange{RESET} something to run   {YELLOW}#{RESET} look at this   {DIM}dim = detail{RESET}", flush=True)
             print(flush=True)
             print_info("[*]", "output files", indent=1)
