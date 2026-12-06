@@ -416,7 +416,11 @@ def _ssh_pwn3d_label(raw: str) -> str:
     member whose shell is UAC-filtered, which nxc prints as 'with UAC'."""
     low = (raw or "").lower()
     if "with uac" in low:
-        return "ADMIN GROUP · shell is UAC-filtered, elevate first"
+        # nxc infers this from SeUndockPrivilege in `whoami /priv`. Standard
+        # users on Windows 10 have that privilege too, so on its own it proves
+        # nothing. The caller downgrades it when SMB or WMI on the same host
+        # already said the account is not an admin.
+        return "SHELL · admin? unconfirmed, nxc guessed from SeUndockPrivilege — run whoami /groups"
     if "windows" in low:
         return "ADMIN · elevated shell"
     return "ROOT · root, or sudo ALL without a password"
@@ -537,9 +541,8 @@ def build_suggestions(s: Success, ip: str, hostname: str,
                        f"ssh -o UserKnownHostsFile=/dev/null "
                        f"-o StrictHostKeyChecking=no {q(user+'@'+ip)}"))
             if s.is_admin and "with uac" in (s.raw_message or "").lower():
-                e.append(("elevate first: Administrators member, but the shell token is UAC-filtered",
-                          "whoami /groups | findstr Administrators   # confirm, then a UAC bypass or runas with an admin password; "
-                          "SAM/LSA and psexec need the elevated token"))
+                e.append(("admin or not? nxc guessed from SeUndockPrivilege, which standard users have too",
+                          "whoami /groups | findstr /i administrators   # listed = admin (UAC-filtered: bypass UAC); absent = plain user, go privesc"))
         elif proto == "ftp":
             e += [("ftp (active)",   f"ftp -A {qip}"),
                   ("wget recursive", f"wget -r ftp://{q(user)}:{q(secret)}@{ip}/")]
@@ -815,6 +818,12 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
                else f"hash {one}" if one else "")
         _section("LOGINS", sub)
         # one row per protocol: who it was, where, what it gives you
+        # What SMB and WMI said about each account. Those two protocols test
+        # admin rights for real (admin shares, DCOM); ssh's "with UAC" is a guess.
+        verdict_by_user: dict[str, bool] = {}
+        for s in hits:
+            if s.protocol in ("smb", "wmi") and s.user:
+                verdict_by_user[s.user.lower()] = verdict_by_user.get(s.user.lower(), False) or s.is_admin
         rows = []
         for s in hits:
             scope = s.scope
@@ -826,6 +835,9 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
             col, label = privilege_label(s.is_guest, s.is_admin, result.is_dc,
                                          scope == "local", s.protocol, s.raw_message)
             label = label.strip("[]")
+            if (s.protocol == "ssh" and s.is_admin and "with uac" in (s.raw_message or "").lower()
+                    and s.user and verdict_by_user.get(s.user.lower()) is False):
+                col, label = GREEN, "SHELL · not admin: SMB and WMI say plain user; ignore nxc's UAC guess"
             auth = s.auth_type.value if s.auth_type != AuthType.PASSWORD else ""
             if auth: who += f"  ({auth})"
             rows.append((s.protocol.upper(), PROTOCOL_PORTS.get(s.protocol, 0), who, col, label, s.raw_message))
