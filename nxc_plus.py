@@ -264,8 +264,9 @@ import textwrap
 
 def _wrap(text: str, indent: int, width: int|None = None) -> list[str]:
     """Wrap plain text to the terminal, every line indented the same."""
-    width = width or _SEP_W
-    return textwrap.wrap(text, width=max(40, width - indent),
+    # textwrap's width includes the indent it adds, so pass the full width
+    width = max(indent + 30, width or _SEP_W)
+    return textwrap.wrap(text, width=width,
                          initial_indent=" " * indent, subsequent_indent=" " * indent,
                          break_long_words=False, break_on_hyphens=False) or [" " * indent]
 
@@ -403,8 +404,8 @@ def _is_nxc_usage(text: str) -> bool:
 # "LOCAL ADMIN" claimed a privilege the output never showed.
 ADMIN_PWN3D = {"smb", "wmi", "mssql"}
 SHELL_PWN3D = {
-    "winrm": "SHELL — WinRM login (Remote Management Users, or admin)",
-    "rdp":   "SHELL — RDP login (Remote Desktop Users, or admin)",
+    "winrm": "SHELL · Remote Management Users, or admin",
+    "rdp":   "SHELL · Remote Desktop Users, or admin",
 }
 
 
@@ -415,10 +416,10 @@ def _ssh_pwn3d_label(raw: str) -> str:
     member whose shell is UAC-filtered, which nxc prints as 'with UAC'."""
     low = (raw or "").lower()
     if "with uac" in low:
-        return "ADMIN GROUP — UAC-filtered SSH shell: elevate first (UAC bypass / runas) before SAM, LSA or psexec"
+        return "ADMIN GROUP · shell is UAC-filtered, elevate first"
     if "windows" in low:
-        return "ADMIN — elevated SSH shell on Windows"
-    return "ROOT — SSH shell as root, or sudo ALL without a password"
+        return "ADMIN · elevated shell"
+    return "ROOT · root, or sudo ALL without a password"
 
 
 def privilege_label(is_guest: bool, is_admin: bool,
@@ -437,13 +438,12 @@ def privilege_label(is_guest: bool, is_admin: bool,
     if is_admin and proto in SHELL_PWN3D:
         return (GREEN + BOLD, f"[{SHELL_PWN3D[proto]}]")
     if is_admin and is_dc and not local_auth and proto in ADMIN_PWN3D:
-        return (RED + BOLD, "[DOMAIN ADMIN — admin on the DC!]")
+        return (RED + BOLD, "[DOMAIN ADMIN · admin on the DC]")
     if is_admin and proto == "mssql":
-        return (GREEN + BOLD, "[SYSADMIN on the SQL instance — Pwn3d]")
+        return (GREEN + BOLD, "[SYSADMIN · on the SQL instance]")
     if is_admin:
-        return (GREEN + BOLD, "[LOCAL ADMIN — Pwn3d on this host]")
-    who = "local user" if local_auth else "domain user"
-    return (GREEN, f"[valid — {who}]")
+        return (GREEN + BOLD, "[LOCAL ADMIN]")
+    return (GREEN, "[valid local user]" if local_auth else "[valid user]")
 
 
 # ─── Suggested commands ────────────────────────────────────────────────
@@ -536,6 +536,10 @@ def build_suggestions(s: Success, ip: str, hostname: str,
             e.append(("ssh",
                        f"ssh -o UserKnownHostsFile=/dev/null "
                        f"-o StrictHostKeyChecking=no {q(user+'@'+ip)}"))
+            if s.is_admin and "with uac" in (s.raw_message or "").lower():
+                e.append(("elevate first: Administrators member, but the shell token is UAC-filtered",
+                          "whoami /groups | findstr Administrators   # confirm, then a UAC bypass or runas with an admin password; "
+                          "SAM/LSA and psexec need the elevated token"))
         elif proto == "ftp":
             e += [("ftp (active)",   f"ftp -A {qip}"),
                   ("wget recursive", f"wget -r ftp://{q(user)}:{q(secret)}@{ip}/")]
@@ -610,12 +614,12 @@ def build_suggestions(s: Success, ip: str, hostname: str,
 
 
 # ─── Display ───────────────────────────────────────────────────────────
-def print_suggested_commands(result: TargetResult, extra_hash: str|None) -> None:
+def build_suggestion_blocks(result: TargetResult, extra_hash: str|None
+                            ) -> list[tuple[str, list[tuple[str,str]]]]:
+    """[(PROTO header, [(label, cmd), ...]), ...] for every protocol a cred worked on."""
     if not result.successes:
-        return
-    ip   = result.real_ip or result.target
-    host = result.hostname or ip
-    dc_note = " [DC]" if result.is_dc else ""
+        return []
+    ip = result.real_ip or result.target
 
     def sort_key(s: Success) -> tuple[int,int]:
         try: return (ALL_PROTOCOLS.index(s.protocol), int(s.local_auth))
@@ -637,17 +641,91 @@ def print_suggested_commands(result: TargetResult, extra_hash: str|None) -> None
             if s.auth_type == AuthType.HASH:      hdr += "/PtH"
             elif s.auth_type == AuthType.KERBEROS: hdr += "/Kerberos"
             blocks.append((hdr, entries))
+    return blocks
 
-    if not blocks:
-        return
-    print(f"  {CYAN}[*]{RESET} with the creds that worked  {DIM}per protocol, {host}{dc_note}{RESET}", flush=True)
-    for proto_hdr, entries in blocks:
-        print(f"\n      {BOLD}{proto_hdr}{RESET}", flush=True)
-        for sub_label, cmd in entries:
-            print(f"      {ORANGE}# {sub_label}{RESET}", flush=True)
+
+def print_suggested_commands(result: TargetResult, extra_hash: str|None) -> None:
+    """Kept for callers; the host block prints the same thing under NEXT."""
+    blocks = build_suggestion_blocks(result, extra_hash)
+    if blocks:
+        _section("NEXT: USE THE CREDS", f"{result.hostname or result.target}")
+        _print_cmd_blocks(blocks)
+
+
+# ─── Host block layout ─────────────────────────────────────────────────
+# One ruled banner per section, so the eye finds PORTS / LOGINS / NEXT
+# without reading. One blank line between sections, none inside.
+
+def _section(title: str, sub: str = "") -> None:
+    plain = f" {title} " + (f"·  {sub} " if sub else "")
+    fill  = max(4, _SEP_W - len(plain) - 2)
+    text  = f"{CYAN}{BOLD} {title} {RESET}" + (f"{DIM}·  {sub} {RESET}" if sub else "")
+    print(f"\n{CYAN}──{RESET}{text}{CYAN}{'─' * fill}{RESET}", flush=True)
+
+
+_FACT_RE = re.compile(r"\s*\((name|domain|signing|SMBv1|Null Auth|NTLM):\s*([^)]*)\)", re.I)
+
+def _host_facts(info: str) -> tuple[str, str]:
+    """'Windows 10 ... (name:MS01) (domain:x) (signing:True) (SMBv1:None)'
+    -> ('Windows 10 ...', 'domain x · signing on · SMBv1 off')"""
+    facts: list[str] = []
+    for k, v in _FACT_RE.findall(info or ""):
+        k, v = k.lower(), v.strip()
+        if k == "name":
+            continue                                   # already in the header
+        if k == "domain":
+            facts.append(f"domain {v}")
+        elif k == "signing":
+            facts.append("signing " + ("on" if v.lower() == "true" else "OFF" if v.lower() == "false" else v))
+        elif k == "smbv1":
+            facts.append("SMBv1 " + ("ON" if v.lower() == "true" else "off" if v.lower() in ("false", "none") else v))
+        elif k == "null auth":
+            facts.append("null session " + ("ALLOWED" if v.lower() == "true" else "no"))
+        else:
+            facts.append(f"{k} {v}")
+    os_text = _FACT_RE.sub("", info or "").strip()
+    return os_text, " · ".join(facts)
+
+
+def _collapse_ports(ports: list[tuple[int,str,str]]) -> list[tuple[str,str,str]]:
+    """Fold a run of ephemeral ports (>= 49152) with the same service and
+    version into one row: eight msrpc lines said one thing."""
+    out: list[tuple[str,str,str]] = []
+    i = 0
+    while i < len(ports):
+        p, svc, ver = ports[i]
+        j = i
+        while (j + 1 < len(ports) and ports[j+1][0] >= 49152 and p >= 49152
+               and ports[j+1][1] == svc and ports[j+1][2] == ver):
+            j += 1
+        if j - i >= 2:
+            out.append((f"{p}-{ports[j][0]}", svc, f"{ver}  ({j - i + 1} ports)".strip()))
+        else:
+            for k in range(i, j + 1):
+                out.append((str(ports[k][0]), ports[k][1], ports[k][2]))
+        i = j + 1
+    return out
+
+
+def _print_cmd_blocks(blocks: list[tuple[str, list[tuple[str,str]]]]) -> None:
+    for hdr, entries in blocks:
+        print(f"  {BOLD}{hdr}{RESET}", flush=True)
+        for label, cmd in entries:
+            print(f"    {ORANGE}# {label}{RESET}", flush=True)
             for ln in cmd.split("\n"):
-                print(f"            {ln.strip()}", flush=True)
-    print(flush=True)
+                print(f"      {ln.strip()}", flush=True)
+
+
+def _print_port_hints(hints: list[tuple[int|str, str]]) -> None:
+    for port, hint in hints:
+        label, cmds = _split_hint(hint)
+        head = f"  {ORANGE}{str(port):<7}{RESET}"
+        if label and (len(cmds) > 1 or len(cmds[0]) > 70):
+            print(f"{head}{ORANGE}{label}{RESET}", flush=True)
+            for c in cmds:
+                print(f"         {c}", flush=True)
+        else:
+            print(f"{head}{(label + ': ') if label else ''}{'  '.join(cmds)}", flush=True)
 
 
 def print_target_block(result: TargetResult, extra_hash: str|None,
@@ -656,133 +734,63 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
     host = result.hostname or result.target
 
     has_hits   = bool(result.successes or result.guests or result.anon_smb)
-    has_errors = any(m == "[!]"
-                     for lines in result.protocol_lines.values()
-                     for m, _ in lines)
-    has_info = any(m == "[*]"
-                   for lines in result.protocol_lines.values()
-                   for m, _ in lines)
+    has_errors = any(m == "[!]" for lines in result.protocol_lines.values() for m, _ in lines)
+    has_info   = any(m == "[*]" for lines in result.protocol_lines.values() for m, _ in lines)
     if (not has_hits and not has_errors and not has_info
             and not result.nmap_ports and not verbose):
         return
 
-    print(f"\n\n{_SEP}", flush=True)
+    # ── HOST ────────────────────────────────────────────────────────────
+    print(f"\n\n{BOLD}{CYAN}{'━' * _SEP_W}{RESET}", flush=True)
+    os_text, facts = _host_facts(result.target_info)
+    if result.domain and "domain " in facts:
+        facts = re.sub(r"domain \S+", f"domain {result.domain}", facts)
+    is_dc = result.is_dc or any(p == 88 for p, _, _ in result.nmap_ports)
+    dc = f"  {RED}{BOLD}[DC]{RESET}" if is_dc else ""
+    line = f" {BOLD}{host}{RESET}  {ip}"
+    if os_text: line += f"  {os_text}"
+    if facts:   line += f"  {DIM}{facts}{RESET}"
+    print(line + dc, flush=True)
+    print(f"{BOLD}{CYAN}{'━' * _SEP_W}{RESET}", flush=True)
 
-    if result.target_info:
-        # Host identity. The text is what the SMB (or the first protocol that
-        # answered) banner said: OS, build, hostname, domain, signing. Printed
-        # in the CME row shape it looked like one SMB result with nothing to
-        # match it for the other ports, which it never was.
-        dc_flag = " [DC]" if result.is_dc else ""
-        bp = (result.target_info_proto or "smb").upper()
-        print(f"  {CYAN}[*]{RESET} {BOLD}{host}{RESET}  {ip}  {result.target_info}{dc_flag}"
-              f"   {DIM}(host identity, from the {bp} banner){RESET}", flush=True)
-        print(_SEP, flush=True)          # rule under the banner — boxes the host
-    print(flush=True)
-
-    # ── nmap service scan + per-port next steps ────────────────────────
+    # ── PORTS ───────────────────────────────────────────────────────────
     if result.nmap_ports:
-        is_dc = result.is_dc or any(p == 88 for p, _, _ in result.nmap_ports)
-        hdr = f"open ports ({len(result.nmap_ports)})" + ("  [DC]" if is_dc else "")
-        print(f"\n  {CYAN}[*]{RESET} {hdr}", flush=True)
-        for port, svc, ver in result.nmap_ports:
-            line = f"      {GREEN}{port:>5}/tcp{RESET}  {svc:<12}"
-            if ver: line += f"  {DIM}{ver}{RESET}"
-            print(line, flush=True)
-        # next steps for the ports we recognise — but skip the generic recon hint
-        # for any protocol we already authenticated to (the [PROTO] suggested
-        # block + credentialed enum below already cover those, in depth).
-        authed_ports = {PROTOCOL_PORTS[s.protocol] for s in result.successes
-                        if s.protocol in PROTOCOL_PORTS}
-        if any(s.protocol == "smb" for s in result.successes):
-            authed_ports |= {139, 445}
-        hints = [(p, PORT_HINTS[p] if p in PORT_HINTS
-                  else web_hint(p, tls=("ssl" in svc or "https" in svc)))
-                 for p, svc, _ in result.nmap_ports
-                 if p not in authed_ports and (p in PORT_HINTS or "http" in (svc or "").lower())]
-        if hints:
-            # fill in domain/user/pass from what we actually have, so the
-            # commands are copy-paste ready instead of showing placeholders
-            win = next((s for s in result.successes if not s.is_guest), None)
-            dom = result.domain or "<domain>"
-            usr = (win.user if win else "") or "<user>"
-            pw  = (win.secret if (win and not win.is_hash) else "") or "<pass>"
-            def fill(h: str) -> str:
-                return (h.replace("{ip}", ip).replace("{domain}", dom)
-                         .replace("{user}", usr).replace("{pass}", pw))
-            print(f"\n  {CYAN}[*]{RESET} not yet cracked  {DIM}recon per open port{RESET}", flush=True)
-            for port, hint in hints:
-                label, cmds = _split_hint(fill(hint))
-                head = f"      {ORANGE}# {port:<6}{RESET}"
-                if label and (len(cmds) > 1 or len(cmds[0]) > 70):
-                    print(f"{head}{ORANGE}{label}{RESET}", flush=True)
-                    for c in cmds:
-                        print(f"            {c}", flush=True)
-                else:
-                    text = (f"{label}: " if label else "") + "  ".join(cmds)
-                    print(f"{head}{text}", flush=True)
-        print(flush=True)
+        rows = _collapse_ports(result.nmap_ports)
+        _section(f"PORTS ({len(result.nmap_ports)})", "tcp, from nmap")
+        for port, svc, ver in rows:
+            line = f"  {GREEN}{port:>11}{RESET}  {svc:<13}"
+            if ver: line += f" {DIM}{ver}{RESET}"
+            print(line.rstrip(), flush=True)
 
-    # ── notable config flags (worth investigating — NOT auto-vulns) ─────
-    info = result.target_info or ""
-    notes = []
+    # ── NOTABLE ─────────────────────────────────────────────────────────
+    info  = result.target_info or ""
+    notes: list[tuple[str, str]] = []
     if "SMBv1:True" in info:
         notes.append(("SMBv1 enabled (legacy)",
                       f"check MS17-010: nxc smb {ip} -M ms17-010  (verify before trusting)"))
-    if "Null Auth:True" in info:
-        notes.append(("null-session allowed",
-                      f"enum without creds: nxc smb {ip} -u '' -p '' --shares --users --rid-brute"))
+    if "Null Auth:True" in info or (result.anon_smb and result.successes):
+        notes.append(("null session allowed",
+                      f"anyone can enumerate: nxc smb {ip} -u '' -p '' --shares --users --rid-brute"))
     if "signing:False" in info:
         notes.append(("SMB signing not required",
                       "relay candidate: ntlmrelayx with a coercion (PetitPotam/printerbug)"))
-    if notes:
-        print(f"  {YELLOW}[!]{RESET} notable (investigate — not proven vulnerable):", flush=True)
+    errors = [(proto.upper(), msg) for key, lines in result.protocol_lines.items()
+              for marker, msg in lines if marker == "[!]"
+              for proto in [key.split("-", 1)[0]]]
+    if notes or errors:
+        _section("NOTABLE", "worth a look, not proven vulnerable")
         for what, how in notes:
-            print(f"      {YELLOW}# {what}{RESET}  {how}", flush=True)
-        print(flush=True)
-    elif result.open_protocols or result.target_info or result.successes:
-        # host-identity echo — only for a host we actually protocol-scanned.
-        # A pure nmap-recon host (non-nxc ports only) is already identified by
-        # its "open ports" block above; don't fake an SMB line for it.
-        # This used to be printed in the CME shape with the first open protocol
-        # in front ("SMB  <ip>  445  MS01"), which made the mixed-protocol list
-        # under it read as SMB results. It is a host header: say so.
-        print(f"  {CYAN}[*]{RESET} {BOLD}{host or ip}{RESET}  {DIM}{ip}  "
-              f"logins by protocol — port on each line{RESET}", flush=True)
-        print(flush=True)
+            print(f"  {YELLOW}# {what}{RESET}", flush=True)
+            print(f"    {how}", flush=True)
+        for proto, msg in errors:
+            print(f"  {YELLOW}[!]{RESET} {proto} {msg}", flush=True)
 
-    def iprint(marker: str, msg: str, indent: int = 1) -> None:
-        color = _marker_color(marker)
-        body  = f"{'  '*indent}{marker} {hl_comment(msg, color)}"
-        print(f"{color}{body}{RESET}" if color else body, flush=True)
-
+    # ── LOGINS ──────────────────────────────────────────────────────────
     def sort_key(s: Success) -> tuple[int,int]:
         try: return (ALL_PROTOCOLS.index(s.protocol), int(s.local_auth))
         except ValueError: return (len(ALL_PROTOCOLS), int(s.local_auth))
 
-    all_hits = sorted(result.successes, key=sort_key)
-    if all_hits:
-        for s in all_hits:
-            scope = s.scope
-            auth  = s.auth_type.value if s.auth_type != AuthType.PASSWORD else "password"
-            tag   = f"{scope}/{auth}"
-            col, label = privilege_label(s.is_guest, s.is_admin,
-                                         result.is_dc, scope == "local",
-                                         s.protocol, s.raw_message)
-            qual = f"  {col}{label}{RESET}"
-            port = PROTOCOL_PORTS.get(s.protocol, 0)
-            lead = f"{s.protocol.upper():<6}{(str(port) if port else ''):>5}  "
-            iprint("[+]", f"{lead}{s.raw_message}")
-            # the verdict on its own line, under the message, wrapped: a long
-            # label stapled to the end of a long login line wrapped mid-word
-            for i, ln in enumerate(_wrap(f"{tag} · {label}", indent=19)):
-                print(f"{col}{ln}{RESET}" if i == 0 else f"{col}{ln}{RESET}", flush=True)
-        print(flush=True)
-
-    # ── creds that authenticated NOWHERE on this host ───────────────────
-    # Failed [-] lines are hidden unless -v, which made a fully-rejected
-    # credential look like it was never tested at all. Roll each dead cred
-    # up into one line so you can SEE it was tried, where, and why it failed.
+    hits = sorted(result.successes, key=sort_key)
     won_users = {s.user.lower() for s in result.successes if s.user}
     dead: dict[str, dict] = {}
     for key, lines in result.protocol_lines.items():
@@ -791,94 +799,117 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
             if marker != "[-]":
                 continue
             user = msg.split(":", 1)[0].split("\\")[-1].strip()
-            if not user:                       # skip the anon/null-session probe
+            if not user:
                 continue
             rec = dead.setdefault(user, {"protos": set(), "reasons": set()})
             rec["protos"].add(proto)
             rm = re.search(r"\b[A-Z]{2,}(?:_[A-Z0-9]+)+\b", msg)
             if rm:
                 rec["reasons"].add(rm.group(0))
-    printed_dead = False
-    for user, rec in dead.items():
-        if user.lower() in won_users:          # it worked somewhere — not dead
-            continue
-        protos = ", ".join(p for p in ALL_PROTOCOLS if p in rec["protos"])
-        reason = " / ".join(sorted(rec["reasons"])) if rec["reasons"] else "rejected"
-        iprint("[-]", f"{user} — no auth on {protos} ({reason})")
-        printed_dead = True
-    if printed_dead:
-        print(flush=True)
+    dead = {u: r for u, r in dead.items() if u.lower() not in won_users}
 
-    # ── credentialed enumeration actually pulled with the winning cred ──
+    if hits or dead or result.guests:
+        secrets = {s.secret for s in hits if s.secret}
+        one = next(iter(secrets)) if len(secrets) == 1 else ""
+        sub = (f"password {one}" if one and not any(s.is_hash for s in hits)
+               else f"hash {one}" if one else "")
+        _section("LOGINS", sub)
+        # one row per protocol: who it was, where, what it gives you
+        rows = []
+        for s in hits:
+            scope = s.scope
+            who = (f"{s.domain}\\{s.user}" if s.domain and scope == "domain" else s.user or "?")
+            if scope == "local" and s.protocol in WINDOWS_PROTOS:
+                who += " (local)"
+            if not one and s.secret:
+                who += f":{s.secret}"
+            col, label = privilege_label(s.is_guest, s.is_admin, result.is_dc,
+                                         scope == "local", s.protocol, s.raw_message)
+            label = label.strip("[]")
+            auth = s.auth_type.value if s.auth_type != AuthType.PASSWORD else ""
+            if auth: who += f"  ({auth})"
+            rows.append((s.protocol.upper(), PROTOCOL_PORTS.get(s.protocol, 0), who, col, label, s.raw_message))
+        w_who = min(max((len(r[2]) for r in rows), default=10), 44)
+        for proto, port, who, col, label, raw in rows:
+            lead = f"  {GREEN}[+]{RESET} {proto:<6}{(str(port) if port else ''):>5}  {who:<{w_who}}  "
+            indent = 3 + 1 + 6 + 5 + 2 + w_who + 2 + 1
+            wrapped = _wrap(label, indent=indent)
+            print(f"{lead}{col}{wrapped[0].lstrip()}{RESET}", flush=True)
+            for ln in wrapped[1:]:
+                print(f"{col}{ln}{RESET}", flush=True)
+            if verbose:
+                print(f"{' ' * indent}{DIM}{raw}{RESET}", flush=True)
+        for user, rec in dead.items():
+            protos = ", ".join(p for p in ALL_PROTOCOLS if p in rec["protos"])
+            reason = " / ".join(sorted(rec["reasons"])) if rec["reasons"] else "rejected"
+            print(f"  {RED}[-]{RESET} {user} — no auth on {protos} ({reason})", flush=True)
+        for s in result.guests:
+            print(f"  {YELLOW}[!]{RESET} guest mapping: {s.raw_message}"
+                  f"{' (local)' if s.local_auth else ''}  {DIM}bad user, not real auth{RESET}", flush=True)
+
+    # ── SHARES / LOOT ───────────────────────────────────────────────────
+    if result.share_lines:
+        _section("SHARES", "with the cred that worked")
+        for line in result.share_lines:
+            print(f"  {line}", flush=True)
     if result.cred_enum:
         for label, lines in result.cred_enum:
-            tag = f"{RED}" if "SAM" in label or "LSA" in label else f"{CYAN}"
-            print(f"  {tag}[+]{RESET} {label} ({len(lines)}):", flush=True)
+            _section(("LOOT: " if ("SAM" in label or "LSA" in label) else "") + label, f"{len(lines)} lines")
             for ln in lines[:60]:
-                print(f"      {hl_hash(ln)}", flush=True)
-        print(flush=True)
+                print(f"  {hl_hash(ln)}", flush=True)
 
-    # Banner lines: one per distinct message, listing every protocol that
-    # said it. Five near-identical "Windows 10 / Server 2019 ..." rows in a
-    # column told you nothing the first one had not.
-    banners: dict[str, list[str]] = {}
-    for proto in ALL_PROTOCOLS:
-        for scope in (False, True):
-            key   = f"{proto}-{'local' if scope else 'domain'}"
-            lines = result.protocol_lines.get(key)
-            if not lines: continue
-            sn = " (local)" if scope else ""
-            for marker, msg in lines:
-                if marker == "[!]":               iprint("[!]", msg + sn)
-                elif marker == "[-]" and verbose: iprint("[-]", msg + sn)
-                elif marker == "[*]":
-                    who = proto.upper() + ("/local" if scope else "")
-                    banners.setdefault(msg, [])
-                    if who not in banners[msg]:
-                        banners[msg].append(who)
-    if banners:
-        iprint("[*]", "banners")
-        for msg, protos in banners.items():
-            print(f"      {DIM}{', '.join(protos):<18}{RESET} {msg}", flush=True)
-        print(flush=True)
+    # ── BANNERS (verbose only: the host line already carries them) ─────
+    if verbose:
+        banners: dict[str, list[str]] = {}
+        for proto in ALL_PROTOCOLS:
+            for scope in (False, True):
+                lines = result.protocol_lines.get(f"{proto}-{'local' if scope else 'domain'}")
+                for marker, msg in (lines or []):
+                    if marker == "[*]":
+                        who = proto.upper() + ("/local" if scope else "")
+                        banners.setdefault(msg, [])
+                        if who not in banners[msg]: banners[msg].append(who)
+                    elif marker == "[-]":
+                        print(f"  {RED}[-]{RESET} {proto.upper()} {msg}", flush=True)
+        if banners:
+            _section("BANNERS", "what each protocol said")
+            for msg, protos in banners.items():
+                print(f"  {DIM}{', '.join(protos):<26}{RESET} {msg}", flush=True)
 
-    if result.anon_smb and result.successes:
-        # Already authenticated — null session is a notable finding, not a
-        # to-do list (we've enumerated with real creds already).
-        iprint("[!]", "null session also allowed (anonymous SMB) — "
-                      "unauth users can enumerate this host", )
-        print(flush=True)
-    elif result.anon_smb:
-        iprint("[*]", "anonymous SMB — next steps")
-        print(flush=True)
-        for label, cmd in [
+    # ── NEXT ────────────────────────────────────────────────────────────
+    blocks = build_suggestion_blocks(result, extra_hash)
+    if blocks:
+        _section("NEXT: USE THE CREDS", "what the logins above let you run")
+        _print_cmd_blocks(blocks)
+
+    if result.nmap_ports:
+        authed_ports = {PROTOCOL_PORTS[s.protocol] for s in result.successes if s.protocol in PROTOCOL_PORTS}
+        if any(s.protocol == "smb" for s in result.successes):
+            authed_ports |= {139, 445}
+        hints = [(p, PORT_HINTS[p] if p in PORT_HINTS
+                  else web_hint(p, tls=("ssl" in svc or "https" in svc)))
+                 for p, svc, _ in result.nmap_ports
+                 if p not in authed_ports and (p in PORT_HINTS or "http" in (svc or "").lower())]
+        if hints:
+            win = next((s for s in result.successes if not s.is_guest), None)
+            dom = result.domain or "<domain>"
+            usr = (win.user if win else "") or "<user>"
+            pw  = (win.secret if (win and not win.is_hash) else "") or "<pass>"
+            fill = lambda h: (h.replace("{ip}", ip).replace("{domain}", dom)
+                               .replace("{user}", usr).replace("{pass}", pw))
+            _section("NEXT: UNCRACKED PORTS", "recon on what no cred opened")
+            _print_port_hints([(p, fill(h)) for p, h in hints])
+
+    if result.anon_smb and not result.successes:
+        _section("NEXT: NULL SESSION", "SMB answers without a password")
+        _print_cmd_blocks([("SMB", [
             ("list shares",           f"smbclient -L //{ip} -N"),
             ("connect to a share",    f"smbclient //{ip}/<SHARE> -N"),
             ("enum4linux-ng",         f"enum4linux-ng -A {ip}"),
-            ("nxc shares",   f"nxc smb {ip} -u '' -p '' --shares"),
-            ("recursive pull SYSVOL", f"smbclient //{ip}/SYSVOL -N -c "
-                                      f"'recurse ON; prompt OFF; mget *'"),
-        ]:
-            print(f"      {ORANGE}# {label}{RESET}", flush=True)
-            print(f"      {cmd}",    flush=True)
-            print(flush=True)
-
-    if result.share_lines:
-        iprint("[*]", "shares (auto-enumerated)")
-        print(flush=True)
-        for line in result.share_lines:
-            print(f"      {line}", flush=True)
-        print(flush=True)
-
-    if result.guests:
-        iprint("[!]", "guest mapping  (map to guest = bad user, not real auth)")
-        for s in result.guests:
-            iprint("[!]", s.raw_message + (" (local)" if s.local_auth else ""), indent=2)
-        print(flush=True)
-
-    if result.successes:
-        print(flush=True)
-        print_suggested_commands(result, extra_hash)
+            ("nxc shares",            f"nxc smb {ip} -u '' -p '' --shares"),
+            ("recursive pull SYSVOL", f"smbclient //{ip}/SYSVOL -N -c 'recurse ON; prompt OFF; mget *'"),
+        ])])
+    print(flush=True)
 
 
 # ─── Input handling ────────────────────────────────────────────────────
@@ -2467,6 +2498,9 @@ class NxcPlus:
 
         if has_files:
             print()
+            print(f"  {DIM}key:{RESET} {GREEN}[+]{RESET} login worked   {GREEN}{BOLD}bold{RESET} shell or admin   "
+                  f"{ORANGE}# orange{RESET} something to run   {YELLOW}#{RESET} look at this   {DIM}dim = detail{RESET}", flush=True)
+            print(flush=True)
             print_info("[*]", "output files", indent=1)
             if self.save_file:   print_info("[*]", f"formatted output  ->  {self.save_file}",   indent=2)
             if self.creds_file:  print_info("[*]", f"valid creds (TSV) ->  {self.creds_file}",  indent=2)
