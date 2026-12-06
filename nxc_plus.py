@@ -702,10 +702,11 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
         # host-identity echo — only for a host we actually protocol-scanned.
         # A pure nmap-recon host (non-nxc ports only) is already identified by
         # its "open ports" block above; don't fake an SMB line for it.
-        proto = (result.open_protocols[0] if result.open_protocols else "smb").upper()
-        port  = PROTOCOL_PORTS.get(result.open_protocols[0]
-                                   if result.open_protocols else "smb", 0)
-        print_cme(proto, ip, port, host or ip, "[*]", ip)
+        # This used to be printed in the CME shape with the first open protocol
+        # in front ("SMB  <ip>  445  MS01"), which made the mixed-protocol list
+        # under it read as SMB results. It is a host header: say so.
+        print(f"  {CYAN}[*]{RESET} {BOLD}{host or ip}{RESET}  {DIM}{ip}  "
+              f"logins by protocol — port on each line{RESET}", flush=True)
         print(flush=True)
 
     def iprint(marker: str, msg: str, indent: int = 1) -> None:
@@ -722,12 +723,14 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
         for s in all_hits:
             scope = s.scope
             auth  = s.auth_type.value if s.auth_type != AuthType.PASSWORD else "password"
-            tag   = f"{s.protocol.upper()}/{scope}/{auth}"
+            tag   = f"{scope}/{auth}"
             col, label = privilege_label(s.is_guest, s.is_admin,
                                          result.is_dc, scope == "local",
                                          s.protocol, s.raw_message)
             qual = f"  {col}{label}{RESET}"
-            iprint("[+]", f"{s.raw_message}   [{tag}]{qual}")
+            port = PROTOCOL_PORTS.get(s.protocol, 0)
+            lead = f"{s.protocol.upper():<6}{(str(port) if port else ''):>5}  "
+            iprint("[+]", f"{lead}{s.raw_message}   [{tag}]{qual}")
         print(flush=True)
 
     # ── creds that authenticated NOWHERE on this host ───────────────────
