@@ -110,6 +110,9 @@ def hl_hash(text: str, base: str = "") -> str:
 ALL_PROTOCOLS      = ["smb","ssh","ldap","ftp","wmi","winrm","rdp","vnc","mssql","nfs"]
 LOCAL_AUTH_PROTOS  = {"smb","wmi","winrm","rdp","mssql"}
 WINDOWS_PROTOS     = {"smb","winrm","wmi","rdp","mssql","ldap"}
+# nxc protocols with no -d / --local-auth flag. Passing either makes nxc print
+# its global usage, which used to be parsed as one rejection per usage line.
+NO_SCOPE_FLAGS     = {"ssh","ftp","nfs","vnc"}
 
 PROTOCOL_PORTS = {
     "smb":445,"ssh":22,"ldap":389,"ftp":21,"wmi":135,
@@ -343,17 +346,45 @@ def q(v: str|None) -> str:
     return shlex.quote(str(v))
 
 
+def _is_nxc_usage(text: str) -> bool:
+    """nxc printed its argument usage instead of running: a bad flag for that
+    protocol, not a credential result."""
+    head = (text or "").lstrip()[:400].lower()
+    return head.startswith("usage: nxc") or "error: unrecognized arguments" in head \
+        or "error: argument" in head
+
+
 # ─── Honest privilege label ────────────────────────────────────────────
+# What nxc's "Pwn3d!" actually proves, per protocol. On smb and wmi it means
+# administrative access. On winrm and rdp it means the account may log in
+# interactively, which the Remote Management Users / Remote Desktop Users
+# groups grant to accounts that are NOT administrators. Calling all of them
+# "LOCAL ADMIN" claimed a privilege the output never showed.
+ADMIN_PWN3D = {"smb", "wmi", "mssql"}
+SHELL_PWN3D = {
+    "winrm": "SHELL — WinRM login (Remote Management Users, or admin)",
+    "rdp":   "SHELL — RDP login (Remote Desktop Users, or admin)",
+    "ssh":   "SHELL — SSH login with root or sudo",
+}
+
+
 def privilege_label(is_guest: bool, is_admin: bool,
-                    is_dc: bool, local_auth: bool) -> tuple[str, str]:
+                    is_dc: bool, local_auth: bool,
+                    protocol: str = "smb") -> tuple[str, str]:
     """Qualifier shown next to a successful login, kept honest:
-    Pwn3d on a DC with a domain cred ~ Domain Admin; Pwn3d on a member = Local
-    Admin of that host; a guest mapping is not real auth; else a plain valid user.
-    Returns (ansi_color_prefix, bracket_text)."""
+    Pwn3d on smb/wmi/mssql is administrative access, and on a DC with a domain
+    cred that is Domain Admin; Pwn3d on winrm/rdp/ssh is an interactive shell,
+    which is not the same as being an admin; a guest mapping is not real auth;
+    else a plain valid user. Returns (ansi_color_prefix, bracket_text)."""
+    proto = (protocol or "").lower()
     if is_guest:
         return (YELLOW, "[guest]")
-    if is_admin and is_dc and not local_auth:
+    if is_admin and proto in SHELL_PWN3D:
+        return (GREEN + BOLD, f"[{SHELL_PWN3D[proto]}]")
+    if is_admin and is_dc and not local_auth and proto in ADMIN_PWN3D:
         return (RED + BOLD, "[DOMAIN ADMIN — admin on the DC!]")
+    if is_admin and proto == "mssql":
+        return (GREEN + BOLD, "[SYSADMIN on the SQL instance — Pwn3d]")
     if is_admin:
         return (GREEN + BOLD, "[LOCAL ADMIN — Pwn3d on this host]")
     who = "local user" if local_auth else "domain user"
@@ -667,7 +698,8 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
             auth  = s.auth_type.value if s.auth_type != AuthType.PASSWORD else "password"
             tag   = f"{s.protocol.upper()}/{scope}/{auth}"
             col, label = privilege_label(s.is_guest, s.is_admin,
-                                         result.is_dc, scope == "local")
+                                         result.is_dc, scope == "local",
+                                         s.protocol)
             qual = f"  {col}{label}{RESET}"
             iprint("[+]", f"{s.raw_message}   [{tag}]{qual}")
         print(flush=True)
@@ -1059,9 +1091,10 @@ class NxcPlus:
         if cred.is_kerberos: cmd.append("--use-kcache")
         elif cred.is_hash:   cmd.extend(["-H", cred.secret])
         else:                cmd.extend(["-p", cred.secret])
-        if self.domain and not local_auth:
+        if self.domain and not local_auth and proto not in NO_SCOPE_FLAGS:
             cmd.extend(["-d", self.domain])
-        if local_auth:       cmd.append("--local-auth")
+        if local_auth and proto not in NO_SCOPE_FLAGS:
+            cmd.append("--local-auth")
         cmd.extend(["--timeout", str(NETEXEC_TIMEOUT), "--log", self.log_file])
         return cmd
 
@@ -1123,6 +1156,11 @@ class NxcPlus:
         scope_label = "local" if local_auth else "domain"
         port = PROTOCOL_PORTS.get(proto, 0)
         had_output = False
+
+        # These protocols have no notion of a domain, so the local pass would
+        # send the exact same command as the domain pass. Run it once.
+        if local_auth and proto in NO_SCOPE_FLAGS:
+            return lines, successes, target_info
 
         for cred_idx, cred in enumerate(self.creds):
             if self._stop.is_set() or host_skip.is_set():
@@ -1203,8 +1241,13 @@ class NxcPlus:
                     lines.append((marker, msg))
 
             if stderr and not stdout:
-                for raw in stderr.split("\n"):
-                    if raw.strip(): lines.append(("[-]", raw.strip()))
+                if _is_nxc_usage(stderr):
+                    lines.append(("[!]", f"nxc rejected the {proto} command line "
+                                         f"(printed its usage) — not a failed login: "
+                                         f"{' '.join(cmd[:3])} ..."))
+                else:
+                    for raw in stderr.split("\n"):
+                        if raw.strip(): lines.append(("[-]", raw.strip()))
         # In recon-only mode (no creds) the nmap ports already list the services,
         # so the "PROTO service detected" lines are just noise — skip them.
         if not lines and proto in self.protocols and not self.recon_only:
@@ -1235,7 +1278,7 @@ class NxcPlus:
                 if show_progress:
                     self._say("SMB", target_ip, 445, hostname, "[+]",
                               msg + " (anonymous)", target)
-        if stderr and not stdout:
+        if stderr and not stdout and not _is_nxc_usage(stderr):
             for raw in stderr.split("\n"):
                 if raw.strip(): out_lines.append(raw.strip())
         return out_lines, success
