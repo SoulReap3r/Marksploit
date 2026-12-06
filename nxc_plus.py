@@ -438,8 +438,8 @@ def _ssh_pwn3d_label(raw: str) -> str:
         # already said the account is not an admin.
         return "SHELL · admin? unconfirmed, nxc guessed from SeUndockPrivilege — run whoami /groups"
     if "windows" in low:
-        return "SHELL · ADMIN, elevated"
-    return "SHELL · ROOT, or sudo ALL without a password"
+        return "ADMIN · elevated shell"
+    return "ROOT · root shell, or sudo ALL without a password"
 
 
 def privilege_label(is_guest: bool, is_admin: bool,
@@ -458,7 +458,7 @@ def privilege_label(is_guest: bool, is_admin: bool,
     if proto == "ssh":
         if is_admin:
             lbl = _ssh_pwn3d_label(raw)
-            return ((YELLOW if "unconfirmed" in lbl else MAGENTA + BOLD), f"[{lbl}]")
+            return ((YELLOW if "unconfirmed" in lbl else RED + BOLD), f"[{lbl}]")
         if "network devices" in (raw or "").lower():
             return (GREEN, "[valid user · logged in, no usable shell]")
         return (MAGENTA + BOLD, "[SHELL · user]")
@@ -467,9 +467,9 @@ def privilege_label(is_guest: bool, is_admin: bool,
     if is_admin and is_dc and not local_auth and proto in ADMIN_PWN3D:
         return (RED + BOLD, "[DOMAIN ADMIN · admin on the DC]")
     if is_admin and proto == "mssql":
-        return (MAGENTA + BOLD, "[SYSADMIN · on the SQL instance]")
+        return (RED + BOLD, "[SYSADMIN · on the SQL instance]")
     if is_admin:
-        return (MAGENTA + BOLD, "[LOCAL ADMIN]")
+        return (RED + BOLD, "[LOCAL ADMIN · Pwn3d on smb/wmi is the real admin test]")
     return (GREEN, "[valid local user]" if local_auth else "[valid user]")
 
 
@@ -873,9 +873,12 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
             if auth: who += f"  ({auth})"
             rows.append((s.protocol.upper(), PROTOCOL_PORTS.get(s.protocol, 0), who, col, label, s.raw_message))
         w_who = min(max((len(r[2]) for r in rows), default=10), 44)
+        any_flag = any("pwn3d" in (r[5] or "").lower() for r in rows)
         for proto, port, who, col, label, raw in rows:
-            lead = f"  {GREEN}[+]{RESET} {proto:<6}{(str(port) if port else ''):>5}  {who:<{w_who}}  "
-            indent = 3 + 1 + 6 + 5 + 2 + w_who + 2 + 1
+            flag = ("Pwn3d!" if "pwn3d" in (raw or "").lower() else "") if any_flag else ""
+            flagcol = f"{DIM}{flag:<7}{RESET} " if any_flag else ""
+            lead = (f"  {GREEN}[+]{RESET} {proto:<6}{(str(port) if port else ''):>5}  {who:<{w_who}}  {flagcol}")
+            indent = 3 + 1 + 6 + 5 + 2 + w_who + 2 + (8 if any_flag else 0) + 1
             wrapped = _wrap(label, indent=indent)
             print(f"{lead}{col}{wrapped[0].lstrip()}{RESET}", flush=True)
             for ln in wrapped[1:]:
@@ -2552,10 +2555,15 @@ class NxcPlus:
             print_info("[*]", f"john --format=krb5tgs   kerb.hash  --wordlist={WORDLIST}  # Kerberoast  (hashcat -m 13100)", indent=2)
             print_info("[*]", f"john --format=NT        ntds.hash  --wordlist={WORDLIST}  # NTLM  (hashcat -m 1000)", indent=2)
 
+        # Colour key, always, ordered by how much access you have. Hotter = more.
+        print()
+        print(f"  {DIM}access, low to high:{RESET}  "
+              f"{GREEN}valid user{RESET} cred works, no shell  {DIM}→{RESET}  "
+              f"{MAGENTA}{BOLD}SHELL{RESET} you are on the box, escalate  {DIM}→{RESET}  "
+              f"{RED}{BOLD}ADMIN{RESET} you own it", flush=True)
+        print(f"  {DIM}Pwn3d! is nxc's own flag: admin on smb/wmi/mssql, only a login on winrm/rdp/ssh.   "
+              f"{RESET}{ORANGE}# orange{RESET}{DIM} = run this   {RESET}{YELLOW}yellow{RESET}{DIM} = unconfirmed, check it{RESET}", flush=True)
         if has_files:
-            print()
-            print(f"  {DIM}key:{RESET} {GREEN}[+]{RESET} login worked   {MAGENTA}{BOLD}purple{RESET} you get a shell (or admin)   {RED}{BOLD}red{RESET} domain admin   "
-                  f"{ORANGE}# orange{RESET} something to run   {YELLOW}#{RESET} look at this   {DIM}dim = detail{RESET}", flush=True)
             print(flush=True)
             print_info("[*]", "output files", indent=1)
             if self.save_file:   print_info("[*]", f"formatted output  ->  {self.save_file}",   indent=2)
