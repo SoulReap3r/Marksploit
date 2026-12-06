@@ -260,6 +260,34 @@ def cme_line(proto,ip,port,hostname,marker,msg,color="") -> str:
     body   = f"{marker} {msg}"
     return f"{prefix}{color}{body}{RESET}" if color else f"{prefix}{body}"
 
+import textwrap
+
+def _wrap(text: str, indent: int, width: int|None = None) -> list[str]:
+    """Wrap plain text to the terminal, every line indented the same."""
+    width = width or _SEP_W
+    return textwrap.wrap(text, width=max(40, width - indent),
+                         initial_indent=" " * indent, subsequent_indent=" " * indent,
+                         break_long_words=False, break_on_hyphens=False) or [" " * indent]
+
+_HINT_LABEL = re.compile(r"^([A-Za-z][\w /+-]{0,24}?):\s+(.*)$")
+
+def _split_hint(hint: str) -> tuple[str, list[str]]:
+    """'web: whatweb u; gobuster ...; nikto ...  (note)'  ->  ('web', [cmd, cmd, cmd (note)])
+    One command per line reads; three on one line wraps into soup."""
+    label, rest = "", hint.strip()
+    m = _HINT_LABEL.match(rest)
+    if m and not m.group(1).lower().startswith(("http", "https")):
+        label, rest = m.group(1).strip(), m.group(2).strip()
+    note = ""
+    nm = re.search(r"\s{2,}\(([^()]*)\)\s*$", rest)
+    if nm:
+        note, rest = nm.group(1), rest[:nm.start()].rstrip()
+    cmds = [c.strip() for c in re.split(r";\s+(?=[A-Za-z])", rest) if c.strip()]
+    if note and cmds:
+        cmds[-1] = f"{cmds[-1]}   # {note}"
+    return label, cmds
+
+
 def _marker_color(marker: str) -> str:
     return {"[+]":GREEN,"[-]":RED,"[*]":CYAN,"[!]":YELLOW}.get(marker,"")
 
@@ -612,14 +640,14 @@ def print_suggested_commands(result: TargetResult, extra_hash: str|None) -> None
 
     if not blocks:
         return
-    print_info("[*]", f"suggested next steps  {host}{dc_note}")
-    print(flush=True)
+    print(f"  {CYAN}[*]{RESET} with the creds that worked  {DIM}per protocol, {host}{dc_note}{RESET}", flush=True)
     for proto_hdr, entries in blocks:
-        print(f"  [{proto_hdr}]", flush=True)
+        print(f"\n      {BOLD}{proto_hdr}{RESET}", flush=True)
         for sub_label, cmd in entries:
-            print(f"    {ORANGE}# {sub_label}{RESET}", flush=True)
-            print(f"    {cmd}",        flush=True)
-        print(flush=True)
+            print(f"      {ORANGE}# {sub_label}{RESET}", flush=True)
+            for ln in cmd.split("\n"):
+                print(f"            {ln.strip()}", flush=True)
+    print(flush=True)
 
 
 def print_target_block(result: TargetResult, extra_hash: str|None,
@@ -682,9 +710,17 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
             def fill(h: str) -> str:
                 return (h.replace("{ip}", ip).replace("{domain}", dom)
                          .replace("{user}", usr).replace("{pass}", pw))
-            print(f"\n  {CYAN}[*]{RESET} next steps  {DIM}(ports not yet cracked){RESET}", flush=True)
+            print(f"\n  {CYAN}[*]{RESET} not yet cracked  {DIM}recon per open port{RESET}", flush=True)
             for port, hint in hints:
-                print(f"      {ORANGE}# {port}{RESET}  {fill(hint)}", flush=True)
+                label, cmds = _split_hint(fill(hint))
+                head = f"      {ORANGE}# {port:<6}{RESET}"
+                if label and (len(cmds) > 1 or len(cmds[0]) > 70):
+                    print(f"{head}{ORANGE}{label}{RESET}", flush=True)
+                    for c in cmds:
+                        print(f"            {c}", flush=True)
+                else:
+                    text = (f"{label}: " if label else "") + "  ".join(cmds)
+                    print(f"{head}{text}", flush=True)
         print(flush=True)
 
     # ── notable config flags (worth investigating — NOT auto-vulns) ─────
@@ -736,7 +772,11 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
             qual = f"  {col}{label}{RESET}"
             port = PROTOCOL_PORTS.get(s.protocol, 0)
             lead = f"{s.protocol.upper():<6}{(str(port) if port else ''):>5}  "
-            iprint("[+]", f"{lead}{s.raw_message}   [{tag}]{qual}")
+            iprint("[+]", f"{lead}{s.raw_message}")
+            # the verdict on its own line, under the message, wrapped: a long
+            # label stapled to the end of a long login line wrapped mid-word
+            for i, ln in enumerate(_wrap(f"{tag} · {label}", indent=19)):
+                print(f"{col}{ln}{RESET}" if i == 0 else f"{col}{ln}{RESET}", flush=True)
         print(flush=True)
 
     # ── creds that authenticated NOWHERE on this host ───────────────────
@@ -778,7 +818,10 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
                 print(f"      {hl_hash(ln)}", flush=True)
         print(flush=True)
 
-    seen_info: set[tuple[str, str]] = set()
+    # Banner lines: one per distinct message, listing every protocol that
+    # said it. Five near-identical "Windows 10 / Server 2019 ..." rows in a
+    # column told you nothing the first one had not.
+    banners: dict[str, list[str]] = {}
     for proto in ALL_PROTOCOLS:
         for scope in (False, True):
             key   = f"{proto}-{'local' if scope else 'domain'}"
@@ -789,11 +832,15 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
                 if marker == "[!]":               iprint("[!]", msg + sn)
                 elif marker == "[-]" and verbose: iprint("[-]", msg + sn)
                 elif marker == "[*]":
-                    info_key = (proto, msg)
-                    if info_key in seen_info:
-                        continue
-                    seen_info.add(info_key)
-                    iprint("[*]", f"{proto.upper()} {msg}" + sn)
+                    who = proto.upper() + ("/local" if scope else "")
+                    banners.setdefault(msg, [])
+                    if who not in banners[msg]:
+                        banners[msg].append(who)
+    if banners:
+        iprint("[*]", "banners")
+        for msg, protos in banners.items():
+            print(f"      {DIM}{', '.join(protos):<18}{RESET} {msg}", flush=True)
+        print(flush=True)
 
     if result.anon_smb and result.successes:
         # Already authenticated — null session is a notable finding, not a
