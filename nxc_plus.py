@@ -1489,15 +1489,15 @@ class NxcPlus:
         checks = [("shares",          base() + ["--shares"]),
                   ("users",           base() + ["--users"]),
                   ("password policy",  base() + ["--pass-pol"]),
-                  ("logged-on users", base() + ["--loggedon-users"])]
+                  ("logged-on users", base() + ["--loggedon-users"]),
+                  ("network interfaces", base() + ["--interfaces"])]
         if is_dc and not s.local_auth:
             checks += [("groups",                base() + ["--groups"]),
                        ("GPP passwords (SYSVOL)", base() + ["-M", "gpp_password"]),
                        ("GPP autologin (SYSVOL)", base() + ["-M", "gpp_autologin"])]
         if s.is_admin:
             checks += [("SAM hashes (local)",   base() + ["--sam"]),
-                       ("LSA secrets",          base() + ["--lsa"]),
-                       ("network interfaces",   base() + ["-M", "enum_interfaces"])]
+                       ("LSA secrets",          base() + ["--lsa"])]
         out: list[tuple[str, list[str]]] = []
         for label, cmd in checks:
             if self._stop.is_set(): break
@@ -1622,7 +1622,12 @@ class NxcPlus:
                           result: "TargetResult") -> list[str]:
         pivots, shown = set(), []
         for raw in _ANSI_RE.sub("", stdout).splitlines():
-            if "|" not in raw or "-IP Address-" in raw:
+            # --interfaces prints "- IPv4: 10.1.2.3"; the old registry module
+            # printed a "|" table. Read both, nothing else (the SMB prefix on
+            # every line carries the scanned IP and must not count).
+            if "ipv4:" in raw.lower():
+                raw = raw.lower().split("ipv4:", 1)[1]
+            elif "|" not in raw or "-IP Address-" in raw:
                 continue
             for found in self._IPV4_RE.findall(raw):
                 if found == host_ip or found.startswith(("255.", "0.", "127.")):
