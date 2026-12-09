@@ -705,8 +705,8 @@ def _host_facts(info: str) -> tuple[str, str]:
     facts: list[str] = []
     for k, v in _FACT_RE.findall(info or ""):
         k, v = k.lower(), v.strip()
-        if k == "name":
-            continue                                   # already in the header
+        if k == "name" or not v:
+            continue                      # name is in the header; skip empty values
         if k == "domain":
             facts.append(f"domain {v}")
         elif k == "signing":
@@ -718,6 +718,8 @@ def _host_facts(info: str) -> tuple[str, str]:
         else:
             facts.append(f"{k} {v}")
     os_text = _FACT_RE.sub("", info or "").strip()
+    if os_text.lower() in ("none", "unknown", "windows"):
+        os_text = ""                      # nxc's placeholder when the OS is unreadable
     return os_text, " · ".join(facts)
 
 
