@@ -389,6 +389,18 @@ def q(v: str|None) -> str:
     return shlex.quote(str(v))
 
 
+def _route_to(ip: str) -> tuple[str, str]:
+    """(interface, gateway) the kernel would use to reach ip, or ("", "")."""
+    try:
+        out = subprocess.run(["ip", "route", "get", ip], capture_output=True,
+                             text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "", ""
+    dev = re.search(r"\bdev\s+(\S+)", out)
+    via = re.search(r"\bvia\s+(\S+)", out)
+    return (dev.group(1) if dev else ""), (via.group(1) if via else "")
+
+
 def _nxc_noise(text: str) -> str | None:
     """nxc wrote something about itself instead of a result. Returns a short
     reason, or None when stderr looks like real per-credential output.
@@ -878,7 +890,7 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
         any_flag = any("pwn3d" in (r[5] or "").lower() for r in rows)
         for proto, port, who, col, label, raw in rows:
             flag = ("Pwn3d!" if "pwn3d" in (raw or "").lower() else "") if any_flag else ""
-            flagcol = f"{DIM}{flag:<7}{RESET} " if any_flag else ""
+            flagcol = f"{GREEN}{BOLD}{flag:<7}{RESET} " if any_flag else ""
             lead = (f"  {GREEN}[+]{RESET} {proto:<6}{(str(port) if port else ''):>5}  {who:<{w_who}}  {flagcol}")
             indent = 3 + 1 + 6 + 5 + 2 + w_who + 2 + (8 if any_flag else 0) + 1
             wrapped = _wrap(label, indent=indent)
@@ -2084,8 +2096,19 @@ class NxcPlus:
             return
         print_info("[!]", f"port probe skipped {len(skipped)}/{len(results)} targets with no open checked ports")
         if len(skipped) == len(results):
-            print_info("[!]", "no targets reached nxc; retry with --no-port-probe or raise --target-workers more slowly")
-            print_info("[*]", "example: nxc3 -t <target> -u <user> -p <pass> --no-port-probe --target-workers 3")
+            first = skipped[0].real_ip or skipped[0].target
+            dev, via = _route_to(first)
+            tunnel = dev and re.match(r"(ligolo|tun|tap|wg|ppp)", dev) and dev != "tun0"
+            print_info("[!]", "nothing answered on any port, on any target: nothing was tested")
+            if dev and not tunnel:
+                print_info("[!]", f"{first} routes out {dev}" + (f" via {via}" if via else "")
+                           + " — not through a pivot tunnel")
+                print_info("[*]", "if this is an internal subnet, bring the tunnel up first "
+                                  "(ligolo: start the agent on the pivot box, then add the route), "
+                                  "then check: ip route get " + first)
+            else:
+                print_info("[*]", f"route to {first} looks right ({dev}); hosts may be filtering the probe: "
+                                  "retry with --no-port-probe")
         print()
 
     # ── banner ─────────────────────────────────────────────────────────
@@ -2137,20 +2160,45 @@ class NxcPlus:
         print(f"{BOLD}{CYAN}{bar}{RESET}")
         print()
         print_info("[*]", f"scan complete  —  {n_win}/{len(results)} targets with credentials")
-        for r in results:
-            if not r.scanned: continue
-            ip     = r.real_ip or r.target
-            host   = r.hostname or r.target
-            ok     = r.successes or r.anon_smb
-            marker = "[+]" if ok else "[-]"
-            proto  = (r.open_protocols[0] if r.open_protocols else "smb").upper()
-            port   = PROTOCOL_PORTS.get(r.open_protocols[0]
-                                        if r.open_protocols else "smb", 445)
-            dc_tag   = " [DC]" if r.is_dc else ""
-            cred_tag = (f" — {len(r.successes)} cred(s)" if r.successes else
-                        " — anon smb"  if r.anon_smb   else "")
-            print_cme(proto, ip, port, host, marker,
-                      host + dc_tag + cred_tag + f"  [{r.elapsed:.1f}s]")
+        scanned = [r for r in results if r.scanned]
+        if not scanned:
+            print()
+            return
+        _section("EXPOSURE", "per host: best access, and the services that gave it or could")
+        # services worth naming when open: what an attacker would try next
+        WATCH = {88: "Kerberos (DC)", 389: "LDAP", 1433: "MSSQL", 3306: "MySQL", 3307: "MySQL",
+                 3389: "RDP", 5985: "WinRM", 5986: "WinRM/TLS", 22: "SSH", 21: "FTP",
+                 2049: "NFS", 5900: "VNC", 80: "HTTP", 443: "HTTPS", 8080: "HTTP", 8443: "HTTPS"}
+        rank = {"ADMIN": 3, "SHELL": 2, "valid": 1, "none": 0}
+        for r in scanned:
+            ip, host = r.real_ip or r.target, r.hostname or r.target
+            best, how = "none", []
+            for sc in r.successes:
+                col, lbl = privilege_label(sc.is_guest, sc.is_admin, r.is_dc,
+                                           sc.scope == "local", sc.protocol, sc.raw_message)
+                up = lbl.upper()
+                tier = ("ADMIN" if any(k in up for k in ("LOCAL ADMIN", "DOMAIN ADMIN", "SYSADMIN",
+                                                         "ROOT ·", "ADMIN · ELEVATED")) else
+                        "SHELL" if "SHELL" in up else "valid")
+                if rank[tier] > rank[best]:
+                    best = tier
+                how.append(sc.protocol.upper())
+            colour = {"ADMIN": RED + BOLD, "SHELL": MAGENTA + BOLD, "valid": GREEN, "none": DIM}[best]
+            word = {"ADMIN": "ADMIN", "SHELL": "SHELL", "valid": "valid cred", "none": "no access"}[best]
+            dc = f" {RED}{BOLD}[DC]{RESET}" if r.is_dc else ""
+            via = f"  via {', '.join(dict.fromkeys(how))}" if how else ""
+            print(f"  {BOLD}{host:<10}{RESET} {ip:<16} {colour}{word:<11}{RESET}{via}{dc}", flush=True)
+            exposed = [f"{WATCH[p]} {p}" for p, _, _ in r.nmap_ports if p in WATCH]
+            notes = []
+            info = r.target_info or ""
+            if "signing:False" in info: notes.append("SMB signing off (relay)")
+            if "SMBv1:True" in info:    notes.append("SMBv1 on")
+            if r.anon_smb:              notes.append("null session")
+            if r.pivot_subnets:         notes.append("dual-homed → " + ", ".join(r.pivot_subnets))
+            if exposed:
+                print(f"  {'':<27} {DIM}open:{RESET} {', '.join(exposed)}", flush=True)
+            if notes:
+                print(f"  {'':<27} {YELLOW}! {'  · '.join(notes)}{RESET}", flush=True)
         print()
 
     # ── JSON output ────────────────────────────────────────────────────
