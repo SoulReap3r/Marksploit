@@ -315,6 +315,23 @@ class TestSprayMerge:
         nxc_plus.NxcPlus._merge_round(base, win)
         assert base.cred_enum == [("SHARES", ["C$", "ADMIN$"])]
 
+    def test_cred_enum_richer_admin_beats_thinner_user(self):
+        # Non-admin cred enumerated shares (weight 2); a later admin cred
+        # enumerated shares + SAM + LSA (weight 5). Admin's must win.
+        user_enum  = [("SHARES", ["C$", "IPC$"])]
+        admin_enum = [("SHARES", ["C$", "IPC$"]), ("SAM", ["a", "b"]), ("LSA", ["x"])]
+        base = self._result(cred_enum=user_enum)
+        win  = self._result(cred_enum=admin_enum)
+        nxc_plus.NxcPlus._merge_round(base, win)
+        assert base.cred_enum == admin_enum
+
+    def test_cred_enum_thinner_later_round_does_not_clobber(self):
+        admin_enum = [("SHARES", ["C$"]), ("SAM", ["a", "b"])]
+        base = self._result(cred_enum=admin_enum)
+        later = self._result(cred_enum=[("SHARES", ["C$"])])   # weaker cred, later round
+        nxc_plus.NxcPlus._merge_round(base, later)
+        assert base.cred_enum == admin_enum
+
     def test_loot_hashes_and_plaintext_union(self):
         base = self._result(loot_hashes=["h1"], plaintext=["user:pass1"])
         win  = self._result(loot_hashes=["h1", "h2"], plaintext=["svc:pass2"])
@@ -345,6 +362,51 @@ class TestSprayMerge:
         later = self._result(share_lines=[])
         nxc_plus.NxcPlus._merge_round(base, later)
         assert base.share_lines == ["\\\\host\\C$"]
+
+
+class TestJsonCompleteness:
+    """Fix #8: --json-output silently omitted ports and all loot."""
+
+    def _runner_with(self, result, tmp_path):
+        runner = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        runner.json_out = str(tmp_path / "out.json")
+        runner.log_file = "log.txt"
+        runner.creds_file = None
+        runner.kerberos = False
+        runner.protocols = ["smb"]
+        runner.spray = True
+        return runner
+
+    def test_json_includes_ports_and_loot(self, tmp_path):
+        r = nxc_plus.TargetResult(target="10.0.0.1")
+        r.nmap_ports = [(445, "microsoft-ds", ""), (88, "kerberos", "")]
+        r.cred_enum = [("SHARES", ["C$", "ADMIN$"])]
+        r.domain_users = ["alice", "bob"]
+        r.plaintext = ["svc:Passw0rd"]
+        r.loot_hashes = ["Administrator:500:aad3b::31d6c:::"]
+        r.pivot_subnets = ["10.9.0.0/24"]
+        runner = self._runner_with(r, tmp_path)
+        runner._write_json([r])
+        import json as _json
+        data = _json.load(open(runner.json_out))
+        t = data["targets"][0]
+        assert t["nmap_ports"] == [
+            {"port": 445, "service": "microsoft-ds", "version": ""},
+            {"port": 88, "service": "kerberos", "version": ""}]
+        assert t["cred_enum"] == [{"section": "SHARES", "lines": ["C$", "ADMIN$"]}]
+        assert t["domain_users"] == ["alice", "bob"]
+        assert t["plaintext"] == ["svc:Passw0rd"]
+        assert t["loot_hashes"] == ["Administrator:500:aad3b::31d6c:::"]
+        assert t["pivot_subnets"] == ["10.9.0.0/24"]
+
+    def test_json_still_parses_with_empty_result(self, tmp_path):
+        r = nxc_plus.TargetResult(target="10.0.0.2")
+        runner = self._runner_with(r, tmp_path)
+        runner._write_json([r])
+        import json as _json
+        data = _json.load(open(runner.json_out))
+        t = data["targets"][0]
+        assert t["nmap_ports"] == [] and t["loot_hashes"] == []
 
 
 class TestFlagWarnings:

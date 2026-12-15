@@ -1936,13 +1936,17 @@ class NxcPlus:
             ex.real_ip      = r.real_ip or ex.real_ip
         for k, lines in r.protocol_lines.items():
             ex.protocol_lines.setdefault(k, []).extend(lines)
+        # "Richer wins", not "first non-empty": a later admin cred's enum
+        # (shares + SAM + LSA) must beat an earlier non-admin cred's (shares
+        # only), and a recovered nmap must beat a transient-failed one.
         if len(r.nmap_ports) > len(ex.nmap_ports):
             ex.nmap_ports = r.nmap_ports
-        if r.cred_enum and not ex.cred_enum:
+        _enum_weight = lambda ce: sum(len(lines) for _, lines in ce)
+        if _enum_weight(r.cred_enum) > _enum_weight(ex.cred_enum):
             ex.cred_enum = r.cred_enum
-        if r.share_lines and not ex.share_lines:
+        if len(r.share_lines) > len(ex.share_lines):
             ex.share_lines = r.share_lines
-        if r.anon_smb_lines and not ex.anon_smb_lines:
+        if len(r.anon_smb_lines) > len(ex.anon_smb_lines):
             ex.anon_smb_lines = r.anon_smb_lines
         if r.domain_users:
             ex.domain_users = sorted(set(ex.domain_users) | set(r.domain_users))
@@ -2325,6 +2329,16 @@ class NxcPlus:
                 "elapsed_seconds":round(r.elapsed,2),
                 "open_protocols":r.open_protocols,"closed_protocols":r.closed_protocols,
                 "anon_smb":r.anon_smb,"share_lines":r.share_lines,
+                # Recon + loot: these were silently absent from the JSON export,
+                # so a consumer parsing it got no ports and none of the loot.
+                "nmap_ports":[{"port":p,"service":svc,"version":ver}
+                              for p,svc,ver in r.nmap_ports],
+                "cred_enum":[{"section":label,"lines":lines}
+                             for label,lines in r.cred_enum],
+                "domain_users":r.domain_users,
+                "plaintext":r.plaintext,
+                "loot_hashes":r.loot_hashes,
+                "pivot_subnets":r.pivot_subnets,
                 "successes":[ser(s) for s in r.successes],
                 "guests":[ser(s) for s in r.guests],
             } for r in results],
