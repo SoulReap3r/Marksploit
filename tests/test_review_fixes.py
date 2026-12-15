@@ -195,6 +195,48 @@ class TestNmapCache:
 # Fix 5 — flag-combo warnings (smoke tests: no exceptions, right winner named)
 # ────────────────────────────────────────────────────────────────────────
 
+class TestNmapRateScaling:
+    """Fix #6 (follow-up to #2): --min-rate is only applied at top<=1000
+    because the default 5000pps dropped packets on top-10000 service scans."""
+
+    def _build_cmd(self, nmap_top: int) -> list[str]:
+        runner = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        runner.nmap_portlist = ""
+        runner.nmap_full = False
+        runner.nmap_top = nmap_top
+        runner.nmap_rate = 5000
+        runner.nmap_timeout = 300
+        captured = []
+        runner._run_proc = lambda cmd, timeout: (captured.append(cmd) or ("", "", False))
+        runner._nmap_scan("10.0.0.1")
+        assert captured, "no nmap command was built"
+        return captured[0]
+
+    def test_top_1000_keeps_min_rate(self):
+        cmd = self._build_cmd(1000)
+        assert "--min-rate" in cmd, cmd
+        assert cmd[cmd.index("--min-rate") + 1] == "5000"
+
+    def test_top_10000_drops_min_rate(self):
+        cmd = self._build_cmd(10000)
+        assert "--min-rate" not in cmd, cmd
+
+    def test_top_5000_drops_min_rate(self):
+        cmd = self._build_cmd(5000)
+        assert "--min-rate" not in cmd
+
+    def test_top_500_keeps_min_rate(self):
+        cmd = self._build_cmd(500)
+        assert "--min-rate" in cmd
+
+    def test_either_case_keeps_sv_and_top_ports(self):
+        for n in (1000, 10000):
+            cmd = self._build_cmd(n)
+            assert "-sV" in cmd
+            assert "--top-ports" in cmd
+            assert cmd[cmd.index("--top-ports") + 1] == str(n)
+
+
 class TestFlagWarnings:
     def test_ports_overrides_nmap_top_flag_valid(self):
         """Parser accepts the combo — the main() warning is what names the winner."""

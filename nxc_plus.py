@@ -1362,8 +1362,15 @@ class NxcPlus:
             so2, _, t2 = self._run_proc(c2, self.nmap_timeout)
             svc = self._parse_nmap_grep(so2 if not t2 else so1)
         else:
+            # --min-rate paired with -sV --top-ports N drops packets when N is
+            # wide: the probe layer has to send-and-wait per port, and a forced
+            # floor at 5000pps on a lossy tunnel yields tcpwrapped rows and
+            # missing ports. Safe at top-1000 (observed reliable); unsafe at
+            # top-10000. Over the threshold, let -T4's own pacing take over.
             c = ["nmap", "-Pn", "--open", "-sV", "--top-ports", str(self.nmap_top),
-                 "--min-rate", str(self.nmap_rate), "-T4", ip, "-oG", "-"]
+                 "-T4", ip, "-oG", "-"]
+            if self.nmap_top <= 1000:
+                c[-3:-3] = ["--min-rate", str(self.nmap_rate)]
             so, _, t = self._run_proc(c, self.nmap_timeout)
             if t: return []
             svc = self._parse_nmap_grep(so)
