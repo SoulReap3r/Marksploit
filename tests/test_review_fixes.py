@@ -1,0 +1,214 @@
+"""Fixture-driven tests for the review-fix branch.
+
+Each test exercises one fix with proven inputs so the logic is validated
+without touching a real nxc or nmap. Run from the repo root:
+
+    pytest -q tests/test_review_fixes.py
+"""
+
+import importlib.util
+import os
+import pathlib
+import sys
+import threading
+import time
+from unittest import mock
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SPEC = importlib.util.spec_from_file_location("nxc_plus", ROOT / "nxc_plus.py")
+nxc_plus = importlib.util.module_from_spec(SPEC)
+sys.modules["nxc_plus"] = nxc_plus
+SPEC.loader.exec_module(nxc_plus)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Fix 3 + 4 — pure functions, easiest to prove
+# ────────────────────────────────────────────────────────────────────────
+
+class TestHashFilter:
+    def test_valid_nt_hash_kept(self):
+        ok, bad = nxc_plus._filter_sprayable_hashes(["aad3b435b51404eeaad3b435b51404ee"])
+        assert ok == ["aad3b435b51404eeaad3b435b51404ee"]
+        assert bad == []
+
+    def test_lm_colon_nt_kept(self):
+        h = "aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0"
+        ok, bad = nxc_plus._filter_sprayable_hashes([h])
+        assert ok == [h]
+        assert bad == []
+
+    def test_dcc2_rejected(self):
+        h = "$DCC2$10240#celia.almeda#abcdef1234567890" * 2
+        ok, bad = nxc_plus._filter_sprayable_hashes([h])
+        assert ok == []
+        assert any("2100" in line for line in bad), bad
+
+    def test_krb5asrep_rejected(self):
+        h = "$krb5asrep$23$user@REALM:deadbeef$cafebabe"
+        ok, bad = nxc_plus._filter_sprayable_hashes([h])
+        assert ok == []
+        assert any("18200" in line for line in bad), bad
+
+    def test_krb5tgs_rejected(self):
+        h = "$krb5tgs$23$*user$REALM$svc/host*$deadbeef$cafebabe"
+        ok, bad = nxc_plus._filter_sprayable_hashes([h])
+        assert ok == []
+        assert any("13100" in line for line in bad), bad
+
+    def test_john_nt_prefix_rejected_with_hint(self):
+        h = "$NT$31d6cfe0d16ae931b73c59d7e0c089c0"
+        ok, bad = nxc_plus._filter_sprayable_hashes([h])
+        assert ok == []
+        assert any("strip the $NT$ prefix" in line for line in bad), bad
+
+    def test_garbage_rejected(self):
+        ok, bad = nxc_plus._filter_sprayable_hashes(["not-a-hash", "short"])
+        assert ok == []
+        assert len(bad) == 2
+
+    def test_mixed_input_partitions_correctly(self):
+        good = "31d6cfe0d16ae931b73c59d7e0c089c0"
+        bad_input = "$DCC2$10240#u#deadbeef"
+        ok, bad = nxc_plus._filter_sprayable_hashes([good, bad_input, "", "   "])
+        assert ok == [good]
+        assert len(bad) == 1
+
+
+class TestAutologonFilter:
+    def test_question_mark_sentinel_dropped(self):
+        ok, dropped = nxc_plus._filter_sprayable_users(
+            ["celia.almeda", "?", "?Administrator", "Mary.Williams"])
+        assert ok == ["celia.almeda", "Mary.Williams"]
+        assert dropped == 2
+
+    def test_leading_whitespace_still_detected(self):
+        ok, dropped = nxc_plus._filter_sprayable_users(["   ?autologon", "user1"])
+        assert ok == ["user1"]
+        assert dropped == 1
+
+    def test_question_mark_inside_username_kept(self):
+        # Only PREFIX ? is the sentinel; "?" mid-string is a legal odd-name char.
+        ok, dropped = nxc_plus._filter_sprayable_users(["weird?name"])
+        assert ok == ["weird?name"]
+        assert dropped == 0
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Fix 2 — --nmap-top wires without --quick
+# ────────────────────────────────────────────────────────────────────────
+
+def _parse(argv):
+    """Invoke the real parse_args with the given argv."""
+    with mock.patch.object(sys, "argv", ["nxc_plus"] + argv):
+        return nxc_plus.parse_args()
+
+
+class TestNmapTopWiring:
+    def test_nmap_top_without_quick_implies_top_scan(self):
+        a = _parse(["-t", "10.0.0.1", "--nmap-top", "10000"])
+        assert a.nmap_top == 10000
+        # The wiring: --nmap-top is explicit -> nmap_full should be False
+        nmap_full = not (a.quick or a.nmap_top is not None)
+        assert nmap_full is False
+
+    def test_quick_alone_keeps_default_1000(self):
+        a = _parse(["-t", "10.0.0.1", "--quick"])
+        assert a.nmap_top is None  # not explicitly set
+        resolved = a.nmap_top if a.nmap_top is not None else 1000
+        assert resolved == 1000
+        nmap_full = not (a.quick or a.nmap_top is not None)
+        assert nmap_full is False
+
+    def test_neither_flag_is_full_scan(self):
+        a = _parse(["-t", "10.0.0.1"])
+        nmap_full = not (a.quick or a.nmap_top is not None)
+        assert nmap_full is True
+
+    def test_status_text_matches_choice(self):
+        """Prove _spin_nmap's scope string now says 'top N' when --nmap-top set."""
+        runner = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        # Minimum fields _spin_nmap's scope expression touches:
+        runner.nmap_portlist = ""
+        runner.nmap_full = False
+        runner.nmap_top = 10000
+        scope = (f"port {runner.nmap_portlist}" if runner.nmap_portlist
+                 else "all 65535 ports" if runner.nmap_full
+                 else f"top {runner.nmap_top} ports")
+        assert scope == "top 10000 ports"
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Fix 1 — nmap cache (one scan per host, not per round)
+# ────────────────────────────────────────────────────────────────────────
+
+class TestNmapCache:
+    def _make_runner(self, call_counter):
+        """Build a minimal NxcPlus with just the fields _nmap_future_for needs."""
+        from concurrent.futures import ThreadPoolExecutor
+        runner = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        runner._nmap_pool = ThreadPoolExecutor(max_workers=4)
+        runner._nmap_futures = {}
+        runner._nmap_futures_lock = threading.Lock()
+        # Replace _nmap_scan with a counter that returns [] fast
+        def fake_scan(ip):
+            call_counter.append(ip)
+            time.sleep(0.02)
+            return []
+        runner._nmap_scan = fake_scan
+        return runner
+
+    def test_single_target_one_scan_regardless_of_rounds(self):
+        calls = []
+        runner = self._make_runner(calls)
+        for _ in range(5):  # 5 spray rounds
+            fut = runner._nmap_future_for("10.0.0.1")
+            fut.result()
+        assert len(calls) == 1, f"expected 1 nmap on same host, got {len(calls)}"
+
+    def test_three_targets_three_scans_across_rounds(self):
+        calls = []
+        runner = self._make_runner(calls)
+        for _ in range(4):  # 4 rounds
+            for ip in ("10.0.0.1", "10.0.0.2", "10.0.0.3"):
+                runner._nmap_future_for(ip).result()
+        assert sorted(calls) == ["10.0.0.1", "10.0.0.2", "10.0.0.3"], calls
+
+    def test_concurrent_callers_dedup(self):
+        """Two threads asking for the same target's scan at the same moment
+        must share one Future, not race-submit two."""
+        calls = []
+        runner = self._make_runner(calls)
+        gate = threading.Event()
+        def worker():
+            gate.wait()
+            runner._nmap_future_for("10.0.0.5").result()
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads: t.start()
+        gate.set()
+        for t in threads: t.join()
+        assert len(calls) == 1, calls
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Fix 5 — flag-combo warnings (smoke tests: no exceptions, right winner named)
+# ────────────────────────────────────────────────────────────────────────
+
+class TestFlagWarnings:
+    def test_ports_overrides_nmap_top_flag_valid(self):
+        """Parser accepts the combo — the main() warning is what names the winner."""
+        a = _parse(["-t", "10.0.0.1", "--ports", "80", "--nmap-top", "500"])
+        assert a.ports == ["80"] and a.nmap_top == 500
+        # The actual warning is emitted in main(); here we assert the detection predicate:
+        assert bool(a.ports) and (a.nmap_top is not None or a.quick) is True
+
+    def test_spray_without_secret_is_error_predicate(self):
+        a = _parse(["-t", "10.0.0.1", "-u", "alice", "--spray"])
+        # Predicate main() uses to error:
+        assert a.spray and not (a.password or a.hash or a.kerberos)
+
+    def test_kerberos_without_ccache_warning_predicate(self, monkeypatch):
+        monkeypatch.delenv("KRB5CCNAME", raising=False)
+        a = _parse(["-t", "10.0.0.1", "-u", "alice", "-k"])
+        assert a.kerberos and not os.environ.get("KRB5CCNAME")

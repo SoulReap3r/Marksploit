@@ -21,7 +21,7 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, Future
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -986,6 +986,49 @@ def read_value_or_file(source: str) -> list[str]:
             raise ValueError(f"Cannot read '{source}': {exc}") from exc
     return [source]
 
+# A valid nxc -H value is the 32-char NT hash (or LM:NT). Anything else is
+# a PHC-style string nxc will immediately reject: in secretsdump output the
+# common sources of confusion are $DCC2$... (crack with hashcat -m 2100) and
+# $krb5*$... (AS-REP/kerberoast tickets, -m 18200/13100). Spraying one wastes
+# a round AND records a failed-login event on the target - so we drop them
+# with a hashcat hint before they reach nxc.
+_UNSPRAYABLE_PREFIXES = (
+    ("$DCC2$",  "DCC2 (cached domain logon): crack with hashcat -m 2100"),
+    ("$krb5asrep$", "AS-REP roast: crack with hashcat -m 18200"),
+    ("$krb5tgs$",   "Kerberoast ticket: crack with hashcat -m 13100"),
+    ("$krb5pa$",    "Kerberos pre-auth timestamp: crack with hashcat -m 7500"),
+    ("$NT$",        "John-formatted NT hash: strip the $NT$ prefix and pass the 32-char hex"),
+)
+_NT_HASH_RE = re.compile(r"^[0-9a-fA-F]{32}(:[0-9a-fA-F]{32})?$")
+
+def _filter_sprayable_hashes(hashes: list[str]) -> tuple[list[str], list[str]]:
+    """Return (sprayable, rejections). A rejection is one explanatory line per
+    hash that nxc cannot consume."""
+    ok, rejected = [], []
+    for h in hashes:
+        hl = h.strip()
+        if not hl:
+            continue
+        matched = False
+        for pref, hint in _UNSPRAYABLE_PREFIXES:
+            if hl.lower().startswith(pref.lower()):
+                rejected.append(f"{hl[:60]}{'...' if len(hl) > 60 else ''}  →  {hint}")
+                matched = True
+                break
+        if matched:
+            continue
+        if not _NT_HASH_RE.match(hl):
+            rejected.append(f"{hl[:60]}{'...' if len(hl) > 60 else ''}  →  not an NT hash (expected 32 hex chars or LM:NT)")
+            continue
+        ok.append(hl)
+    return ok, rejected
+
+def _filter_sprayable_users(users: list[str]) -> tuple[list[str], int]:
+    """Drop autologon placeholders (lines starting with '?' are the sentinel
+    secretsdump writes when the policy records the hash but masks the user)."""
+    ok = [u for u in users if not u.lstrip().startswith("?")]
+    return ok, len(users) - len(ok)
+
 def _expand_single(spec: str, max_hosts: int) -> list[str]:
     """Expand one target spec: CIDR, dash-range (1.2.3.4-6), or plain host."""
     if "/" in spec:
@@ -1135,6 +1178,12 @@ class NxcPlus:
         self._hb_pause = False           # silence spinner during spray-delay countdown
         self._hb_thread: threading.Thread | None = None
         self._nmap_pool = ThreadPoolExecutor(max_workers=max(1, self.target_workers))
+        # One nmap per host, shared across spray rounds and target workers.
+        # Without this, _run_spray's R rounds × T targets issued R·T full scans
+        # against the same T hosts. The Future is submitted once, then every
+        # later caller awaits the same result. See _scan_target.
+        self._nmap_futures: dict[str, Future] = {}
+        self._nmap_futures_lock = threading.Lock()
 
     def _build_creds(self) -> list[Cred]:
         if self.kerberos:
@@ -1685,6 +1734,18 @@ class NxcPlus:
                             and not re.fullmatch(r"[0-9a-fA-F]{32,}", val.strip())):
                         result.plaintext.append(f"{name.strip()}:{val.strip()}")
 
+    def _nmap_future_for(self, target: str) -> Future:
+        """One nmap Future per target, shared across callers and rounds.
+        First caller submits; later callers (another spray round, another
+        target worker on the same host) await the existing Future instead
+        of firing a duplicate scan."""
+        with self._nmap_futures_lock:
+            fut = self._nmap_futures.get(target)
+            if fut is None:
+                fut = self._nmap_pool.submit(self._nmap_scan, target)
+                self._nmap_futures[target] = fut
+            return fut
+
     # ── one target ─────────────────────────────────────────────────────
     def _scan_target(self, target: str,
                      preprobed_protos: list[str]|None = None,
@@ -1710,7 +1771,7 @@ class NxcPlus:
         if (self.nmap and not open_protos and not self.no_port_probe
                 and not self._stop.is_set()):
             try:
-                fut = self._nmap_pool.submit(self._nmap_scan, target)
+                fut = self._nmap_future_for(target)
                 if show_progress: self._spin_nmap(fut, target)
                 recon_ports = fut.result()
             except Exception:
@@ -1720,7 +1781,7 @@ class NxcPlus:
         # scan happens — reveals web / non-standard ports the probe set misses.
         nmap_future = None
         if self.nmap and open_protos and not self._stop.is_set():
-            nmap_future = self._nmap_pool.submit(self._nmap_scan, target)
+            nmap_future = self._nmap_future_for(target)
 
         if not open_protos and not recon_ports:
             result.scanned = False; result.skipped_reason = "no open ports"
@@ -2761,8 +2822,8 @@ def parse_args() -> argparse.Namespace:
         help="Scan only nmap's top ports (see --nmap-top) instead of all 65535. "
              "Faster, and it misses things: the default is the full two-stage scan.")
     recon.add_argument("--full", action="store_true", help=argparse.SUPPRESS)   # now the default
-    recon.add_argument("--nmap-top", type=int, default=1000, metavar="N",
-        help="Top-N TCP ports for --quick. Default: 1000.")
+    recon.add_argument("--nmap-top", type=int, default=None, metavar="N",
+        help="Scan only the top-N TCP ports (implies --quick). Default off: full scan.")
     recon.add_argument("--nmap-rate", type=int, default=5000, metavar="N",
         help="nmap --min-rate. Default: 5000.")
     recon.add_argument("--nmap-timeout", type=int, default=300, metavar="SEC",
@@ -2814,6 +2875,20 @@ def main() -> int:
     if args.kerberos and (args.password or args.hash):
         print(f"{RED}{BOLD}Error:{RESET} -k cannot combine with -p or -H.",
               file=sys.stderr); return 1
+
+    # Flag-combo warnings: silent precedence between recon flags has bitten the
+    # user more than once. Name the winner so intent is never ambiguous.
+    def _warn(msg: str) -> None:
+        print(f"{YELLOW}{BOLD}[!]{RESET} {msg}", file=sys.stderr)
+    if args.ports and (args.nmap_top is not None or args.quick):
+        _warn("--ports overrides --nmap-top / --quick (service-scan runs on exactly the ports you named)")
+    if args.full and (args.quick or args.nmap_top is not None):
+        _warn("--full ignored: --quick / --nmap-top win (--full is already the default)")
+    if args.kerberos and not os.environ.get("KRB5CCNAME"):
+        _warn("-k given but KRB5CCNAME is not set — nxc will have no ticket cache to use (export KRB5CCNAME=/path/to/ccache)")
+    if args.spray and not (args.password or args.hash or args.kerberos):
+        print(f"{RED}{BOLD}Error:{RESET} --spray needs at least one secret (-p / -H / -k).",
+              file=sys.stderr); return 1
     # Creds are optional: pure recon runs with no -u at all. If a user IS given,
     # a secret must come with it.
     if args.user and not args.kerberos and not args.password and not args.hash:
@@ -2837,6 +2912,23 @@ def main() -> int:
         users     = read_value_or_file(args.user) if args.user else []
         passwords = read_value_or_file(args.password) if args.password else []
         hashes    = read_value_or_file(args.hash)     if args.hash     else []
+
+        # Drop autologon '?' sentinels so a spray doesn't waste a round on a
+        # non-username. If every row was a sentinel, say so and exit.
+        users, dropped = _filter_sprayable_users(users)
+        if dropped:
+            print_info("[!]", f"skipped {dropped} '?'-prefixed autologon placeholder(s) from user list")
+        if args.user and not users:
+            raise ValueError("user list is only autologon '?'-sentinels — nothing to spray")
+
+        # Reject hashes nxc cannot consume (DCC2 / $krb5*) before they
+        # become failed-login events on the target.
+        if hashes:
+            hashes, rejections = _filter_sprayable_hashes(hashes)
+            for r in rejections:
+                print_info("[!]", f"rejected hash: {r}")
+            if args.hash and not hashes:
+                raise ValueError("no sprayable hashes left after filtering (use hashcat with the mode suggested, then pass the cleartext as -p)")
         protocols = parse_protocol_list(args.protocols)
         if not protocols:
             raise ValueError("No protocols selected.")
@@ -2856,8 +2948,12 @@ def main() -> int:
             spray=args.spray, spray_delay=args.spray_delay,
             auto_enum=not args.no_enum, timeout_skip=args.timeout_skip,
             deleg=not args.no_deleg, domain=args.domain,
-            nmap=not args.no_nmap, nmap_full=not args.quick,
-            nmap_top=args.nmap_top, nmap_rate=args.nmap_rate,
+            # --nmap-top N implies top-N scan (don't require --quick as well).
+            # --quick alone keeps its default top-1000.
+            nmap=not args.no_nmap,
+            nmap_full=not (args.quick or args.nmap_top is not None),
+            nmap_top=args.nmap_top if args.nmap_top is not None else 1000,
+            nmap_rate=args.nmap_rate,
             nmap_timeout=args.nmap_timeout,
             nmap_portlist=portlist,
         )
