@@ -151,11 +151,12 @@ class TestNmapCache:
         runner._nmap_pool = ThreadPoolExecutor(max_workers=4)
         runner._nmap_futures = {}
         runner._nmap_futures_lock = threading.Lock()
-        # Replace _nmap_scan with a counter that returns [] fast
+        # Replace _nmap_scan with a counter that returns a real-looking result
+        # (not empty — empty is a transient failure and is no longer cached).
         def fake_scan(ip):
             call_counter.append(ip)
             time.sleep(0.02)
-            return []
+            return [(445, "microsoft-ds", "")]
         runner._nmap_scan = fake_scan
         return runner
 
@@ -174,6 +175,53 @@ class TestNmapCache:
             for ip in ("10.0.0.1", "10.0.0.2", "10.0.0.3"):
                 runner._nmap_future_for(ip).result()
         assert sorted(calls) == ["10.0.0.1", "10.0.0.2", "10.0.0.3"], calls
+
+    def test_empty_result_not_cached(self):
+        """A transient first-round failure (empty list) must NOT be cached:
+        later rounds re-fire so the host's ports can still appear."""
+        calls = []
+        runner = self._make_runner(calls)
+        # First scan returns empty (simulate transient failure); second returns a port.
+        results = iter([[], [(445, "microsoft-ds", "")]])
+        def fake(ip):
+            calls.append(ip)
+            time.sleep(0.01)
+            return next(results)
+        runner._nmap_scan = fake
+        assert runner._nmap_future_for("10.0.0.9").result() == []
+        # Second call should re-fire and get the real result:
+        assert runner._nmap_future_for("10.0.0.9").result() == [(445, "microsoft-ds", "")]
+        assert len(calls) == 2
+
+    def test_exception_not_cached(self):
+        """If the scan raised, the cached Future is discarded and a retry fires."""
+        calls = []
+        runner = self._make_runner(calls)
+        results = iter([RuntimeError("timeout"), [(22, "ssh", "")]])
+        def fake(ip):
+            calls.append(ip)
+            r = next(results)
+            if isinstance(r, Exception): raise r
+            return r
+        runner._nmap_scan = fake
+        with pytest.raises(RuntimeError):
+            runner._nmap_future_for("10.0.0.8").result()
+        assert runner._nmap_future_for("10.0.0.8").result() == [(22, "ssh", "")]
+        assert len(calls) == 2
+
+    def test_non_empty_still_cached(self):
+        """Regression guard: a good result must stay cached across rounds."""
+        calls = []
+        runner = self._make_runner(calls)
+        results = iter([[(445, "microsoft-ds", "")], [(999, "WRONG", "")]])
+        def fake(ip):
+            calls.append(ip)
+            return next(results)
+        runner._nmap_scan = fake
+        first = runner._nmap_future_for("10.0.0.7").result()
+        second = runner._nmap_future_for("10.0.0.7").result()
+        assert first == second == [(445, "microsoft-ds", "")]
+        assert len(calls) == 1
 
     def test_concurrent_callers_dedup(self):
         """Two threads asking for the same target's scan at the same moment

@@ -1745,9 +1745,22 @@ class NxcPlus:
         """One nmap Future per target, shared across callers and rounds.
         First caller submits; later callers (another spray round, another
         target worker on the same host) await the existing Future instead
-        of firing a duplicate scan."""
+        of firing a duplicate scan.
+
+        Empty results aren't cached: in spray mode the pre-probe already
+        confirmed open nxc ports on this host, so an empty nmap return
+        means a transient first-round failure, not "nothing here". Caching
+        that empty would leave every later round blind to the host's ports
+        (observed on MS02: LOGINS block populated, PORTS block blank).
+        """
         with self._nmap_futures_lock:
             fut = self._nmap_futures.get(target)
+            if fut is not None and fut.done():
+                try:
+                    if not fut.result():  # empty list => transient; re-fire
+                        fut = None
+                except Exception:          # scan raised => retry
+                    fut = None
             if fut is None:
                 fut = self._nmap_pool.submit(self._nmap_scan, target)
                 self._nmap_futures[target] = fut
