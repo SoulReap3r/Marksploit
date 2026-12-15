@@ -1916,6 +1916,43 @@ class NxcPlus:
             self._clear_progress()
         return result
 
+    @staticmethod
+    def _merge_round(ex: "TargetResult", r: "TargetResult") -> None:
+        """Fold a later spray round's result for a host into the one kept
+        from the first round. Round 1's cred (first in the list) usually
+        fails, so its base result is empty for everything that needs a
+        working login or a good nmap. Carry the richer values forward —
+        otherwise the winning round's shares, loot, pivots and ports are
+        silently lost."""
+        ex.successes.extend(r.successes)
+        ex.guests.extend(r.guests)
+        ex.anon_smb = ex.anon_smb or r.anon_smb
+        if r.target_info and not ex.target_info:
+            ex.target_info  = r.target_info
+            ex.target_info_proto = r.target_info_proto
+            ex.hostname     = r.hostname
+            ex.domain       = r.domain
+            ex.is_dc        = r.is_dc
+            ex.real_ip      = r.real_ip or ex.real_ip
+        for k, lines in r.protocol_lines.items():
+            ex.protocol_lines.setdefault(k, []).extend(lines)
+        if len(r.nmap_ports) > len(ex.nmap_ports):
+            ex.nmap_ports = r.nmap_ports
+        if r.cred_enum and not ex.cred_enum:
+            ex.cred_enum = r.cred_enum
+        if r.share_lines and not ex.share_lines:
+            ex.share_lines = r.share_lines
+        if r.anon_smb_lines and not ex.anon_smb_lines:
+            ex.anon_smb_lines = r.anon_smb_lines
+        if r.domain_users:
+            ex.domain_users = sorted(set(ex.domain_users) | set(r.domain_users))
+        if r.plaintext:
+            ex.plaintext = list(dict.fromkeys(ex.plaintext + r.plaintext))
+        if r.loot_hashes:
+            ex.loot_hashes = list(dict.fromkeys(ex.loot_hashes + r.loot_hashes))
+        if r.pivot_subnets:
+            ex.pivot_subnets = sorted(set(ex.pivot_subnets) | set(r.pivot_subnets))
+
     # ── spray mode ─────────────────────────────────────────────────────
     def _run_spray(self) -> int:
         """Creds-first loop: one credential per round across all targets.
@@ -1981,19 +2018,7 @@ class NxcPlus:
                 if target not in results_map:
                     results_map[target] = r
                 else:
-                    ex = results_map[target]
-                    ex.successes.extend(r.successes)
-                    ex.guests.extend(r.guests)
-                    ex.anon_smb = ex.anon_smb or r.anon_smb
-                    if r.target_info and not ex.target_info:
-                        ex.target_info  = r.target_info
-                        ex.target_info_proto = r.target_info_proto
-                        ex.hostname     = r.hostname
-                        ex.domain       = r.domain
-                        ex.is_dc        = r.is_dc
-                        ex.real_ip      = r.real_ip or ex.real_ip
-                    for k, lines in r.protocol_lines.items():
-                        ex.protocol_lines.setdefault(k, []).extend(lines)
+                    self._merge_round(results_map[target], r)
                 with self._progress_lock:
                     self._done += 1; self._redraw()
 

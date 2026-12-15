@@ -285,6 +285,68 @@ class TestNmapRateScaling:
             assert cmd[cmd.index("--top-ports") + 1] == str(n)
 
 
+class TestSprayMerge:
+    """Fix #7: the per-host round merge used to keep only round 1's result
+    plus a few forwarded fields. Everything a *winning* round produced -
+    shares, loot, domain users, pivots, ports - was dropped. Round 1 is
+    usually the failing cred, so this silently emptied spray-mode enum."""
+
+    def _result(self, **kw):
+        r = nxc_plus.TargetResult(target="10.0.0.1")
+        for k, v in kw.items():
+            setattr(r, k, v)
+        return r
+
+    def test_winning_round_ports_carried_forward(self):
+        base = self._result(nmap_ports=[])                       # round 1 transient-failed
+        win  = self._result(nmap_ports=[(445, "microsoft-ds", "")])
+        nxc_plus.NxcPlus._merge_round(base, win)
+        assert base.nmap_ports == [(445, "microsoft-ds", "")]
+
+    def test_more_complete_ports_win(self):
+        base = self._result(nmap_ports=[(445, "smb", "")])
+        win  = self._result(nmap_ports=[(445, "smb", ""), (88, "kerberos", "")])
+        nxc_plus.NxcPlus._merge_round(base, win)
+        assert len(base.nmap_ports) == 2
+
+    def test_cred_enum_from_winning_round(self):
+        base = self._result(cred_enum=[])
+        win  = self._result(cred_enum=[("SHARES", ["C$", "ADMIN$"])])
+        nxc_plus.NxcPlus._merge_round(base, win)
+        assert base.cred_enum == [("SHARES", ["C$", "ADMIN$"])]
+
+    def test_loot_hashes_and_plaintext_union(self):
+        base = self._result(loot_hashes=["h1"], plaintext=["user:pass1"])
+        win  = self._result(loot_hashes=["h1", "h2"], plaintext=["svc:pass2"])
+        nxc_plus.NxcPlus._merge_round(base, win)
+        assert base.loot_hashes == ["h1", "h2"]            # deduped union, order kept
+        assert base.plaintext == ["user:pass1", "svc:pass2"]
+
+    def test_domain_users_and_pivots_union(self):
+        base = self._result(domain_users=["alice"], pivot_subnets=["10.1.0.0/24"])
+        win  = self._result(domain_users=["bob", "alice"], pivot_subnets=["10.2.0.0/24"])
+        nxc_plus.NxcPlus._merge_round(base, win)
+        assert base.domain_users == ["alice", "bob"]
+        assert base.pivot_subnets == ["10.1.0.0/24", "10.2.0.0/24"]
+
+    def test_successes_accumulate(self):
+        # Prove the extend semantics (round 1's hits + round 3's hits both kept).
+        base = self._result(successes=["a"])
+        win  = self._result(successes=["b"])
+        nxc_plus.NxcPlus._merge_round(base, win)
+        assert base.successes == ["a", "b"]
+
+    def test_share_lines_first_nonempty_wins(self):
+        base = self._result(share_lines=[])
+        win  = self._result(share_lines=["\\\\host\\C$"])
+        nxc_plus.NxcPlus._merge_round(base, win)
+        assert base.share_lines == ["\\\\host\\C$"]
+        # A later empty round must not wipe it:
+        later = self._result(share_lines=[])
+        nxc_plus.NxcPlus._merge_round(base, later)
+        assert base.share_lines == ["\\\\host\\C$"]
+
+
 class TestFlagWarnings:
     def test_ports_overrides_nmap_top_flag_valid(self):
         """Parser accepts the combo — the main() warning is what names the winner."""
