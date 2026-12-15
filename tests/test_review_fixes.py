@@ -364,6 +364,37 @@ class TestSprayMerge:
         assert base.share_lines == ["\\\\host\\C$"]
 
 
+class TestPortUnion:
+    """Fix #9: nmap -sV drops ports under tunnel loss. Union in the ports the
+    TCP probe confirmed open so PORTS never hides a port a login proved open."""
+
+    def test_probe_port_added_when_nmap_missed_it(self):
+        r = nxc_plus.TargetResult(target="10.0.0.1")
+        r.nmap_ports = [(445, "microsoft-ds", ""), (135, "msrpc", "")]
+        r.open_protocols = ["smb", "wmi", "ldap"]   # probe saw ldap:389 too
+        nxc_plus.NxcPlus._augment_ports(r)
+        ports = [p for p, _, _ in r.nmap_ports]
+        assert 389 in ports                          # backfilled
+        assert ports == sorted(ports)                # kept in order
+        added = next(x for x in r.nmap_ports if x[0] == 389)
+        assert "nxc probe" in added[2]               # clearly marked, not fake nmap
+
+    def test_no_duplicate_when_nmap_already_has_it(self):
+        r = nxc_plus.TargetResult(target="10.0.0.1")
+        r.nmap_ports = [(389, "ldap", "Microsoft AD LDAP")]
+        r.open_protocols = ["ldap"]
+        nxc_plus.NxcPlus._augment_ports(r)
+        assert [p for p, _, _ in r.nmap_ports] == [389]   # no dup
+        assert r.nmap_ports[0][2] == "Microsoft AD LDAP"  # real nmap data kept
+
+    def test_nothing_added_when_no_open_protocols(self):
+        r = nxc_plus.TargetResult(target="10.0.0.1")
+        r.nmap_ports = [(80, "http", "")]
+        r.open_protocols = []
+        nxc_plus.NxcPlus._augment_ports(r)
+        assert [p for p, _, _ in r.nmap_ports] == [80]
+
+
 class TestJsonCompleteness:
     """Fix #8: --json-output silently omitted ports and all loot."""
 

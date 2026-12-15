@@ -1911,10 +1911,31 @@ class NxcPlus:
                 if self.debug:
                     import traceback; traceback.print_exc()
 
+        # Union in ports the TCP probe proved open but nmap's -sV dropped under
+        # tunnel packet loss. A port we authenticated against IS open, full
+        # stop - so PORTS never hides e.g. LDAP 389 on a DC after a valid login.
+        if self.nmap:
+            self._augment_ports(result)
+
         result.elapsed = time.time() - start
         if show_progress:
             self._clear_progress()
         return result
+
+    @staticmethod
+    def _augment_ports(result: "TargetResult") -> None:
+        """Add ports the TCP protocol probe confirmed open but nmap missed.
+        nmap -sV can drop a port under packet loss on a lossy/latent tunnel;
+        the probe hit the port directly, so it is open regardless. The port's
+        service is the protocol name, versioned as probe-confirmed so it is
+        never mistaken for a real nmap fingerprint."""
+        have = {p for p, _, _ in result.nmap_ports}
+        for proto in result.open_protocols:
+            port = PROTOCOL_PORTS.get(proto)
+            if port and port not in have:
+                result.nmap_ports.append((port, proto, "confirmed open (nxc probe)"))
+                have.add(port)
+        result.nmap_ports.sort(key=lambda x: x[0])
 
     @staticmethod
     def _merge_round(ex: "TargetResult", r: "TargetResult") -> None:
