@@ -1400,6 +1400,16 @@ class NxcPlus:
         return [(p, svc[p][0], svc[p][1]) for p in sorted(svc)]
 
     # ── scan one (protocol, scope) ─────────────────────────────────────
+    def _run_nxc_probe(self, cmd: list[str], tunneled: bool) -> tuple[str, str, bool]:
+        """Run one nxc probe. Over a pivot tunnel, retry once on timeout: a
+        single dropped packet must not lose the cred that actually works -
+        and with it the host's shares, interface enum and pivot subnet. On a
+        direct link a timeout is a real dead port, so don't double the wait."""
+        stdout, stderr, timed_out = self._run_proc(cmd, SUBPROCESS_TIMEOUT)
+        if timed_out and tunneled and not self._stop.is_set():
+            stdout, stderr, timed_out = self._run_proc(cmd, SUBPROCESS_TIMEOUT)
+        return stdout, stderr, timed_out
+
     def _scan_protocol(self, proto, target, local_auth,
                        shared_identity,
                        host_skip: threading.Event,
@@ -1412,6 +1422,7 @@ class NxcPlus:
         scope_label = "local" if local_auth else "domain"
         port = PROTOCOL_PORTS.get(proto, 0)
         had_output = False
+        tunneled = self._tunneled(target)
 
         # These protocols have no notion of a domain, so the local pass would
         # send the exact same command as the domain pass. Run it once.
@@ -1431,7 +1442,7 @@ class NxcPlus:
 
             cmd = self._nxc_cmd(proto, target, cred, local_auth)
             try:
-                stdout, stderr, timed_out = self._run_proc(cmd, SUBPROCESS_TIMEOUT)
+                stdout, stderr, timed_out = self._run_nxc_probe(cmd, tunneled)
             except InterruptedError:
                 break
 
@@ -1592,12 +1603,15 @@ class NxcPlus:
             checks += [("SAM hashes (local)",   base() + ["--sam"]),
                        ("LSA secrets",          base() + ["--lsa"])]
         out: list[tuple[str, list[str]]] = []
+        tunneled = self._tunneled(ip)
         for label, cmd in checks:
             if self._stop.is_set(): break
             with self._progress_lock:
                 self._phase = f"enum {ip}: {label}"
                 self._redraw()
-            try: so, _, timed = self._run_proc(cmd, SUBPROCESS_TIMEOUT)
+            # Retry over a tunnel: a dropped --interfaces / --shares probe is
+            # how the pivot subnet and share list went missing on a lossy link.
+            try: so, _, timed = self._run_nxc_probe(cmd, tunneled)
             except InterruptedError: break
             if timed: continue
             lines = [l for l in self._parse_nxc_findings(so)

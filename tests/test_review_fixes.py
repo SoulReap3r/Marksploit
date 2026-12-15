@@ -420,6 +420,55 @@ class TestTunnelAwareScan:
         assert "10.0.0.1" in cmd and "-sV" in cmd and "--top-ports" in cmd
 
 
+class TestNxcProbeRetry:
+    """Fix #11: over a pivot tunnel, a single dropped nxc probe lost the
+    working cred (and the host's shares / interface / pivot enum). Retry
+    once when tunneled; never double-wait a dead port on a direct link."""
+
+    def _runner(self):
+        r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        r._stop = __import__("threading").Event()
+        return r
+
+    def test_tunnel_retries_once_on_timeout(self):
+        r = self._runner()
+        results = iter([("", "", True), ("[+] win", "", False)])  # timeout, then success
+        r._run_proc = lambda cmd, t: next(results)
+        out, _, timed = r._run_nxc_probe(["nxc", "smb", "x"], tunneled=True)
+        assert timed is False and out == "[+] win"
+
+    def test_tunnel_retry_is_single_shot(self):
+        r = self._runner()
+        calls = []
+        r._run_proc = lambda cmd, t: (calls.append(1), ("", "", True))[1]  # always timeout
+        _, _, timed = r._run_nxc_probe(["nxc", "smb", "x"], tunneled=True)
+        assert timed is True
+        assert len(calls) == 2            # original + exactly one retry, not a loop
+
+    def test_direct_link_does_not_retry(self):
+        r = self._runner()
+        calls = []
+        r._run_proc = lambda cmd, t: (calls.append(1), ("", "", True))[1]
+        _, _, timed = r._run_nxc_probe(["nxc", "smb", "x"], tunneled=False)
+        assert timed is True
+        assert len(calls) == 1            # no retry on a direct link
+
+    def test_no_retry_once_success(self):
+        r = self._runner()
+        calls = []
+        r._run_proc = lambda cmd, t: (calls.append(1), ("[+] ok", "", False))[1]
+        out, _, timed = r._run_nxc_probe(["nxc", "smb", "x"], tunneled=True)
+        assert timed is False and len(calls) == 1   # first try worked, no retry
+
+    def test_stop_set_suppresses_retry(self):
+        r = self._runner()
+        r._stop.set()
+        calls = []
+        r._run_proc = lambda cmd, t: (calls.append(1), ("", "", True))[1]
+        r._run_nxc_probe(["nxc", "smb", "x"], tunneled=True)
+        assert len(calls) == 1            # cancelled: don't fire the retry
+
+
 class TestPortUnion:
     """Fix #9: nmap -sV drops ports under tunnel loss. Union in the ports the
     TCP probe confirmed open so PORTS never hides a port a login proved open."""
