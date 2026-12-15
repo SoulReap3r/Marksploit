@@ -364,6 +364,62 @@ class TestSprayMerge:
         assert base.share_lines == ["\\\\host\\C$"]
 
 
+class TestTunnelAwareScan:
+    """Fix #10: scan gentler ONLY when the target routes through a pivot
+    tunnel (ligolo/tun1+/tap/wg/ppp). Direct LAN and the exam VPN (tun0)
+    keep the fast path."""
+
+    def test_tunneled_detection(self, monkeypatch):
+        cases = {
+            "ligolo": True, "ligolo0": True, "tun1": True, "tun2": True,
+            "tap0": True, "wg0": True, "ppp0": True,
+            "tun0": False,              # exam VPN — fast, not a pivot
+            "eth0": False, "wlan0": False, "": False,
+        }
+        for dev, expected in cases.items():
+            monkeypatch.setattr(nxc_plus, "_route_to", lambda ip, d=dev: (d, ""))
+            assert nxc_plus.NxcPlus._tunneled("10.0.0.1") is expected, dev
+
+    def _captured_cmds(self, monkeypatch, dev, **runner_attrs):
+        monkeypatch.setattr(nxc_plus, "_route_to", lambda ip: (dev, ""))
+        runner = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        runner.nmap_portlist = ""
+        runner.nmap_full = False
+        runner.nmap_top = 1000
+        runner.nmap_rate = 5000
+        runner.nmap_timeout = 300
+        for k, v in runner_attrs.items():
+            setattr(runner, k, v)
+        caps = []
+        runner._run_proc = lambda cmd, timeout: (caps.append(cmd) or ("", "", False))
+        runner._nmap_scan("10.0.0.1")
+        return caps[0]
+
+    def test_direct_lan_uses_t4_and_min_rate(self, monkeypatch):
+        cmd = self._captured_cmds(monkeypatch, "eth0")
+        assert "-T4" in cmd
+        assert "--min-rate" in cmd            # top-1000 direct keeps the floor
+        assert "--max-retries" not in cmd
+
+    def test_tunnel_uses_t3_retries_no_min_rate(self, monkeypatch):
+        cmd = self._captured_cmds(monkeypatch, "ligolo")
+        assert "-T3" in cmd
+        assert "--max-retries" in cmd and cmd[cmd.index("--max-retries") + 1] == "2"
+        assert "--min-rate" not in cmd        # never force a floor over a tunnel
+        assert "-T4" not in cmd
+
+    def test_tun0_vpn_is_not_treated_as_tunnel(self, monkeypatch):
+        cmd = self._captured_cmds(monkeypatch, "tun0")
+        assert "-T4" in cmd                    # exam VPN keeps the fast path
+        assert "--max-retries" not in cmd
+
+    def test_cmd_still_well_formed(self, monkeypatch):
+        # Target IP present, nmap first, -oG - last — no flag got misplaced.
+        cmd = self._captured_cmds(monkeypatch, "ligolo")
+        assert cmd[0] == "nmap" and cmd[-2:] == ["-oG", "-"]
+        assert "10.0.0.1" in cmd and "-sV" in cmd and "--top-ports" in cmd
+
+
 class TestPortUnion:
     """Fix #9: nmap -sV drops ports under tunnel loss. Union in the ports the
     TCP probe confirmed open so PORTS never hides a port a login proved open."""

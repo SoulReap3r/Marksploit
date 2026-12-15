@@ -1277,6 +1277,8 @@ class NxcPlus:
         i = 0
         scope = (f"port {self.nmap_portlist}" if self.nmap_portlist
                  else "all 65535 ports" if self.nmap_full else f"top {self.nmap_top} ports")
+        if self._tunneled(ip):
+            scope += " · via tunnel, gentler timing"
         while not future.done() and not self._stop.is_set():
             with self._progress_lock:
                 sys.stderr.write(
@@ -1342,23 +1344,46 @@ class NxcPlus:
                     out[port] = (name, ver)
         return out
 
+    @staticmethod
+    def _tunneled(ip: str) -> bool:
+        """True when the kernel routes to ip through a PIVOT tunnel - ligolo,
+        tun1+, tap, wg, ppp - but NOT the exam VPN on tun0 and NOT a direct
+        LAN interface. A pivot tunnel adds latency and packet loss, so nmap
+        there needs gentler timing and retries than a fast local scan."""
+        dev, _ = _route_to(ip)
+        return bool(dev and re.match(r"(ligolo|tun|tap|wg|ppp)", dev) and dev != "tun0")
+
     def _nmap_scan(self, ip: str) -> list[tuple[int, str, str]]:
         """Service scan. Default: all 65535 TCP ports in two stages (find the
-        open ones fast, then -sV only those). --quick: nmap's top ports only."""
+        open ones fast, then -sV only those). --quick: nmap's top ports only.
+
+        Through a pivot tunnel (ligolo) the link is lossy, so switch to -T3
+        with retries and drop --min-rate (a forced send floor just bleeds
+        packets over a tunnel). Direct-LAN targets keep the fast -T4 path.
+        """
+        tunneled = self._tunneled(ip)
+        timing = ["-T3", "--max-retries", "2"] if tunneled else ["-T4"]
+        # --min-rate only on a direct LAN with a bounded sweep: it forces a
+        # send floor that drops packets over a tunnel, and is already unsafe
+        # on a wide direct scan.
+        def with_rate(cmd, allow_rate):
+            if allow_rate and not tunneled:
+                i = cmd.index("-oG")  # insert flags before the output flags
+                cmd[i-1:i-1] = ["--min-rate", str(self.nmap_rate)]
+            return cmd
         if self.nmap_portlist:
             # --ports: service-scan exactly the ports asked for
-            c = ["nmap", "-Pn", "--open", "-sV", "-p", self.nmap_portlist, "-T4", ip, "-oG", "-"]
+            c = ["nmap", "-Pn", "--open", "-sV", "-p", self.nmap_portlist, *timing, ip, "-oG", "-"]
             so, _, t = self._run_proc(c, self.nmap_timeout)
             if t: return []
             svc = self._parse_nmap_grep(so)
         elif self.nmap_full:
-            c1 = ["nmap", "-Pn", "--open", "-p-", "--min-rate", str(self.nmap_rate),
-                  "-T4", ip, "-oG", "-"]
+            c1 = with_rate(["nmap", "-Pn", "--open", "-p-", *timing, ip, "-oG", "-"], True)
             so1, _, t1 = self._run_proc(c1, self.nmap_timeout)
             if t1: return []
             ports = sorted(self._parse_nmap_grep(so1).keys())
             if not ports: return []
-            c2 = ["nmap", "-Pn", "-sV", "-p", ",".join(map(str, ports)), ip, "-oG", "-"]
+            c2 = ["nmap", "-Pn", "-sV", "-p", ",".join(map(str, ports)), *timing, ip, "-oG", "-"]
             so2, _, t2 = self._run_proc(c2, self.nmap_timeout)
             svc = self._parse_nmap_grep(so2 if not t2 else so1)
         else:
@@ -1366,11 +1391,9 @@ class NxcPlus:
             # wide: the probe layer has to send-and-wait per port, and a forced
             # floor at 5000pps on a lossy tunnel yields tcpwrapped rows and
             # missing ports. Safe at top-1000 (observed reliable); unsafe at
-            # top-10000. Over the threshold, let -T4's own pacing take over.
-            c = ["nmap", "-Pn", "--open", "-sV", "--top-ports", str(self.nmap_top),
-                 "-T4", ip, "-oG", "-"]
-            if self.nmap_top <= 1000:
-                c[-3:-3] = ["--min-rate", str(self.nmap_rate)]
+            # top-10000. Over the threshold, let the timing template pace it.
+            c = with_rate(["nmap", "-Pn", "--open", "-sV", "--top-ports", str(self.nmap_top),
+                           *timing, ip, "-oG", "-"], self.nmap_top <= 1000)
             so, _, t = self._run_proc(c, self.nmap_timeout)
             if t: return []
             svc = self._parse_nmap_grep(so)
