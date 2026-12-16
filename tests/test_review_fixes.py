@@ -380,6 +380,33 @@ class TestTunnelAwareScan:
             monkeypatch.setattr(nxc_plus, "_route_to", lambda ip, d=dev: (d, ""))
             assert nxc_plus.NxcPlus._tunneled("10.0.0.1") is expected, dev
 
+    def test_tunnel_named_freely_is_found_by_tun_flags(self, monkeypatch, tmp_path):
+        # ligolo-ng lets you name the interface: int_net is as much a pivot as
+        # ligolo. The kernel marks every tun/tap device with tun_flags.
+        for dev in ("int_net", "tun0"):
+            (tmp_path / dev).mkdir()
+            (tmp_path / dev / "tun_flags").write_text("0x1001\n")
+        (tmp_path / "eth0").mkdir()
+        monkeypatch.setattr(nxc_plus, "_SYS_NET", str(tmp_path))
+        for dev, expected in {"int_net": True, "tun0": False, "eth0": False, "lan_x": False}.items():
+            monkeypatch.setattr(nxc_plus, "_route_to", lambda ip, d=dev: (d, ""))
+            assert nxc_plus.NxcPlus._tunneled("10.0.0.1") is expected, dev
+
+    def test_dead_tunnel_message_says_test_tcp_not_ping(self, monkeypatch, tmp_path, capsys):
+        (tmp_path / "int_net").mkdir()
+        (tmp_path / "int_net" / "tun_flags").write_text("0x1001\n")
+        monkeypatch.setattr(nxc_plus, "_SYS_NET", str(tmp_path))
+        monkeypatch.setattr(nxc_plus, "_route_to", lambda ip: ("int_net", ""))
+        runner = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        runner.no_port_probe = False
+        r = nxc_plus.TargetResult.__new__(nxc_plus.TargetResult)
+        r.scanned, r.skipped_reason, r.real_ip, r.target = False, "no open ports", "10.10.178.140", "10.10.178.140"
+        runner._print_probe_warning([r])
+        out = capsys.readouterr().out
+        assert "not through a pivot tunnel" not in out
+        assert "routes through the pivot tunnel (int_net)" in out
+        assert "nc -zv -w5 10.10.178.140 445" in out and "tunnel_stop" in out
+
     def _captured_cmds(self, monkeypatch, dev, **runner_attrs):
         monkeypatch.setattr(nxc_plus, "_route_to", lambda ip: (dev, ""))
         runner = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)

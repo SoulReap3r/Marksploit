@@ -401,6 +401,21 @@ def _route_to(ip: str) -> tuple[str, str]:
     return (dev.group(1) if dev else ""), (via.group(1) if via else "")
 
 
+_SYS_NET = "/sys/class/net"
+
+
+def _is_pivot_dev(dev: str) -> bool:
+    """A pivot tunnel: ligolo / tun1+ / tap / wg / ppp by name, or any tun/tap
+    device whatever it is called - ligolo-ng lets you name the interface
+    (int_net, intnet ...), and the kernel marks every tun/tap device with
+    /sys/class/net/<dev>/tun_flags. The exam VPN on tun0 is not a pivot."""
+    if not dev or dev == "tun0":
+        return False
+    if re.match(r"(ligolo|tun|tap|wg|ppp)", dev):
+        return True
+    return os.path.exists(os.path.join(_SYS_NET, dev, "tun_flags"))
+
+
 def _nxc_noise(text: str) -> str | None:
     """nxc wrote something about itself instead of a result. Returns a short
     reason, or None when stderr looks like real per-credential output.
@@ -1351,7 +1366,7 @@ class NxcPlus:
         LAN interface. A pivot tunnel adds latency and packet loss, so nmap
         there needs gentler timing and retries than a fast local scan."""
         dev, _ = _route_to(ip)
-        return bool(dev and re.match(r"(ligolo|tun|tap|wg|ppp)", dev) and dev != "tun0")
+        return _is_pivot_dev(dev)
 
     def _nmap_scan(self, ip: str) -> list[tuple[int, str, str]]:
         """Service scan. Default: all 65535 TCP ports in two stages (find the
@@ -2266,7 +2281,7 @@ class NxcPlus:
         if len(skipped) == len(results):
             first = skipped[0].real_ip or skipped[0].target
             dev, via = _route_to(first)
-            tunnel = dev and re.match(r"(ligolo|tun|tap|wg|ppp)", dev) and dev != "tun0"
+            tunnel = _is_pivot_dev(dev)
             print_info("[!]", "nothing answered on any port, on any target: nothing was tested")
             if dev and not tunnel:
                 print_info("[!]", f"{first} routes out {dev}" + (f" via {via}" if via else "")
@@ -2274,6 +2289,13 @@ class NxcPlus:
                 print_info("[*]", "if this is an internal subnet, bring the tunnel up first "
                                   "(ligolo: start the agent on the pivot box, then add the route), "
                                   "then check: ip route get " + first)
+            elif tunnel:
+                print_info("[!]", f"{first} routes through the pivot tunnel ({dev}), but no port answered: "
+                                  "the tunnel is likely carrying no TCP")
+                print_info("[*]", f"test it: nc -zv -w5 {first} 445   (ping is no test - ligolo answers "
+                                  "ICMP from the agent even when TCP is dead)")
+                print_info("[*]", "ligolo console: tunnel_stop, tunnel_start; still dead -> restart the agent "
+                                  "on the pivot box, then nc again before re-running")
             else:
                 print_info("[*]", f"route to {first} looks right ({dev}); hosts may be filtering the probe: "
                                   "retry with --no-port-probe")
