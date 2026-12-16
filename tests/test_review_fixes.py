@@ -1380,3 +1380,43 @@ class TestUnreachableDiagnosis:
         r = _unreach_runner(monkeypatch, "int_tun", down=False, pingable=False,
                             pivot_tun=True, tmp_path=tmp_path)
         assert "doesn't cross a pivot" in r._unreachable_msg()
+
+
+# ────────────────────────────────────────────────────────────────────────
+# windows.old check: confirmed C$ hit -> offline-hive dump next-commands
+# ────────────────────────────────────────────────────────────────────────
+
+def _hit_pw(local_auth=False):
+    return nxc_plus.Success(protocol="smb", local_auth=local_auth, domain="",
+                            user="Administrator", secret="Passw0rd!",
+                            auth_type=nxc_plus.AuthType.PASSWORD, is_admin=True)
+
+
+class TestWindowsOldCheck:
+    SPIDER_HIT = ("SMB  10.0.0.1  445  MS01  [+] Enumerated readable shares\n"
+                  "SMB  10.0.0.1  445  MS01  //10.0.0.1/C$/windows.old/Windows/System32/config/SAM")
+
+    def test_present_emits_dump_commands(self):
+        lines = nxc_plus.NxcPlus._windows_old_lines("10.0.0.1", _hit_pw(), self.SPIDER_HIT)
+        assert any("windows.old PRESENT" in l for l in lines)
+        assert any("--get-file" in l and "SAM" in l for l in lines)
+        assert any("secretsdump" in l and "LOCAL" in l for l in lines)
+
+    def test_absent_is_silent(self):
+        out = "SMB  10.0.0.1  445  MS01  [*] nothing matched"
+        assert nxc_plus.NxcPlus._windows_old_lines("10.0.0.1", _hit_pw(), out) == []
+
+    def test_hash_cred_uses_H(self):
+        s = nxc_plus.Success(protocol="smb", local_auth=True, domain="", user="Administrator",
+                             secret="aad3b...:31d6c...", auth_type=nxc_plus.AuthType.HASH, is_admin=True)
+        lines = nxc_plus.NxcPlus._windows_old_lines("10.0.0.1", s, self.SPIDER_HIT)
+        joined = "\n".join(lines)
+        assert "-H " in joined and "--local-auth" in joined and "-p " not in joined
+
+    def test_check_is_admin_only(self):
+        # the windows.old spider is added only in the is_admin branch of the
+        # check list (C$ needs admin) — guard that it's gated on is_admin
+        import inspect
+        src = inspect.getsource(nxc_plus.NxcPlus._cred_enum)
+        i_admin = src.index("if s.is_admin:")
+        assert src.index('"windows.old"') > i_admin
