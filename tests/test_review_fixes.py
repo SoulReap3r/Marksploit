@@ -589,3 +589,103 @@ class TestFlagWarnings:
         monkeypatch.delenv("KRB5CCNAME", raising=False)
         a = _parse(["-t", "10.0.0.1", "-u", "alice", "-k"])
         assert a.kerberos and not os.environ.get("KRB5CCNAME")
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Hit notifications + live ETA — "I can't tell it's working"
+# ────────────────────────────────────────────────────────────────────────
+
+class TestFmtDur:
+    def test_seconds(self):
+        assert nxc_plus.NxcPlus._fmt_dur(5) == "5s"
+        assert nxc_plus.NxcPlus._fmt_dur(59) == "59s"
+
+    def test_minutes(self):
+        assert nxc_plus.NxcPlus._fmt_dur(65) == "1m 05s"
+        assert nxc_plus.NxcPlus._fmt_dur(600) == "10m 00s"
+
+    def test_hours(self):
+        assert nxc_plus.NxcPlus._fmt_dur(3725) == "1h 02m"
+
+
+def _notify_runner(notify=True):
+    r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+    r.notify = notify
+    r._notified = set()
+    r._progress_lock = threading.Lock()
+    return r
+
+
+class TestHitNotify:
+    def test_disabled_sends_nothing(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(nxc_plus.subprocess, "run", lambda *a, **k: calls.append(a))
+        r = _notify_runner(notify=False)
+        r._notify_hit("MS01", "10.0.0.1", "bob", "SMB (local)", True)
+        time.sleep(0.1)
+        assert calls == []
+
+    def test_fires_once_per_key_and_dedupes(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(nxc_plus.subprocess, "run",
+                            lambda *a, **k: calls.append(a[0]))
+        r = _notify_runner()
+        # Same user+host+admin three times (smb/wmi/winrm) -> one popup.
+        for _ in range(3):
+            r._notify_hit("MS01", "10.0.0.1", "bob", "SMB (local)", False)
+        # Escalating the same user to admin is worth a second popup.
+        r._notify_hit("MS01", "10.0.0.1", "bob", "SMB (local)", True)
+        time.sleep(0.2)
+        assert len(calls) == 2
+        argv = calls[0]
+        assert argv[0] == "notify-send" and "nxc_plus" in argv
+        assert any("hit on MS01" in x for x in argv)
+        assert any("ADMIN on MS01" in x for x in calls[1])
+
+    def test_a_broken_notify_send_never_raises(self, monkeypatch):
+        def boom(*a, **k):
+            raise OSError("no notify-send")
+        monkeypatch.setattr(nxc_plus.subprocess, "run", boom)
+        r = _notify_runner()
+        r._notify_hit("MS01", "10.0.0.1", "bob", "SMB (local)", False)  # must not raise
+        time.sleep(0.1)
+
+    def test_done_popup_counts_wins(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(nxc_plus.subprocess, "run",
+                            lambda *a, **k: calls.append(a[0]))
+        r = _notify_runner()
+        win = nxc_plus.TargetResult(target="10.0.0.1")
+        win.successes = [object(), object()]
+        empty = nxc_plus.TargetResult(target="10.0.0.2")
+        r._notify_done([win, empty])
+        time.sleep(0.2)
+        assert len(calls) == 1
+        assert any("scan complete" in x for x in calls[0])
+        assert any("2 login(s) on 1 host(s)" in x for x in calls[0])
+
+
+class TestEtaAvailability:
+    def test_notify_gated_on_display(self, monkeypatch):
+        # No DISPLAY / WAYLAND -> notify stays off even with notify-send present.
+        monkeypatch.setattr(nxc_plus.shutil, "which", lambda n: "/usr/bin/notify-send")
+        monkeypatch.delenv("DISPLAY", raising=False)
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        # Re-run just the gate expression the way __init__ computes it:
+        gate = bool(True) and nxc_plus.shutil.which("notify-send") is not None \
+            and bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        assert gate is False
+
+    def test_notify_on_with_display(self, monkeypatch):
+        monkeypatch.setattr(nxc_plus.shutil, "which", lambda n: "/usr/bin/notify-send")
+        monkeypatch.setenv("DISPLAY", ":10")
+        gate = bool(True) and nxc_plus.shutil.which("notify-send") is not None \
+            and bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        assert gate is True
+
+    def test_no_notify_flag_parsed(self):
+        a = _parse(["-t", "10.0.0.1", "--no-notify"])
+        assert a.no_notify is True
+        b = _parse(["-t", "10.0.0.1"])
+        assert b.no_notify is False

@@ -1138,7 +1138,7 @@ class NxcPlus:
                  protocols, log_file, creds_file, json_out, save_file, script_file,
                  workers, target_workers, quiet, verbose, debug, no_port_probe, extra_hash,
                  spray, spray_delay, auto_enum, timeout_skip, deleg=True,
-                 domain=None,
+                 domain=None, notify=True,
                  nmap=True, nmap_full=True, nmap_top=1000, nmap_rate=5000,
                  nmap_timeout=300, nmap_portlist=""):
         self.nmap_portlist = nmap_portlist
@@ -1171,6 +1171,11 @@ class NxcPlus:
         self.timeout_skip = timeout_skip
         self.deleg        = deleg
         self.domain       = domain
+        # Desktop popup on every hit, so you know it's working without watching
+        # the terminal. On only when asked for, a notify-send is on PATH, and a
+        # display is attached (headless/SSH-no-X gets nothing, silently).
+        self.notify = bool(notify) and shutil.which("notify-send") is not None \
+            and bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
         self.creds = self._build_creds()
         # No creds = pure recon mode (discover + nmap only, no auth testing)
@@ -1181,6 +1186,8 @@ class NxcPlus:
         self._procs: set[subprocess.Popen] = set()
         self._progress_lock = threading.Lock()
         self._done = self._total = self._scan_done = 0
+        self._hits = 0                   # live tally of protocol hits, shown in the bar
+        self._notified: set[str] = set() # dedupe key per popup (ip:user:admin)
         self._scan_total = len(targets)
         self._current_proto = ""
         self.identity_lock = threading.Lock()
@@ -1222,6 +1229,15 @@ class NxcPlus:
         filled = int(width * done / total)
         return "█" * filled + "░" * (width - filled)
 
+    @staticmethod
+    def _fmt_dur(secs: float) -> str:
+        secs = int(secs)
+        if secs < 60: return f"{secs}s"
+        m, s = divmod(secs, 60)
+        if m < 60: return f"{m}m {s:02d}s"
+        h, m = divmod(m, 60)
+        return f"{h}h {m:02d}m"
+
     def _redraw(self) -> None:
         spin = self._spin_frames[self._spin_i % len(self._spin_frames)]
         overall = ""
@@ -1237,16 +1253,27 @@ class NxcPlus:
                        f"{self._done}/{self._total} protos{label}{RESET}")
         elif phase:
             current = f"  {DIM}│{RESET} {phase}"
+        # live hit tally — ticks up the instant a login lands, so the bar itself
+        # proves work is happening even when no host has finished yet.
+        hits = ""
+        if self._hits:
+            hits = f"  {GREEN}· {self._hits} hit{'s' if self._hits != 1 else ''}{RESET}"
         # elapsed timer — when a host takes ages, this keeps climbing so it's
-        # obvious work is still happening and nothing is hung.
-        elapsed = ""
+        # obvious work is still happening and nothing is hung. Once a host has
+        # finished we can also estimate what's left (wall-clock, parallelism
+        # already baked into the rate).
+        elapsed = eta = ""
         if self._scan_start:
-            secs = int(time.time() - self._scan_start)
-            if secs >= 3:
-                elapsed = f"  {DIM}· {secs}s{RESET}"
+            el = time.time() - self._scan_start
+            if el >= 3:
+                elapsed = f"  {DIM}· {self._fmt_dur(el)}{RESET}"
+            if self._scan_total > 1 and self._scan_done >= 1:
+                rem = (el / self._scan_done) * (self._scan_total - self._scan_done)
+                if rem >= 1:
+                    eta = f"  {DIM}· ~{self._fmt_dur(rem)} left{RESET}"
         if not overall and not current and not self._hb_run.is_set():
             return
-        sys.stderr.write(f"\r\033[K  {CYAN}{spin}{RESET} {overall}{current}{elapsed}  ")
+        sys.stderr.write(f"\r\033[K  {CYAN}{spin}{RESET} {overall}{current}{hits}{elapsed}{eta}  ")
         sys.stderr.flush()
 
     def _heartbeat(self) -> None:
@@ -1302,6 +1329,52 @@ class NxcPlus:
                 sys.stderr.flush()
             time.sleep(0.15); i += 1
         self._clear_progress()
+
+    def _notify_hit(self, host: str, ip: str, user: str,
+                    label: str, is_admin: bool) -> None:
+        """Fire a desktop popup the moment a login works, deduped so the same
+        account on the same host pops once for a login and once if it turns out
+        to be admin. Fire-and-forget in a daemon thread; a broken notify-send
+        never touches the scan."""
+        if not self.notify:
+            return
+        key = f"{ip}:{user}:{int(is_admin)}"
+        with self._progress_lock:
+            if key in self._notified:
+                return
+            self._notified.add(key)
+        where = host or ip
+        title = f"nxc_plus — {'ADMIN' if is_admin else 'hit'} on {where}"
+        body = f"{user}   {label}\n{ip}"
+
+        def _send() -> None:
+            try:
+                subprocess.run(
+                    ["notify-send", "-a", "nxc_plus",
+                     "-u", "critical" if is_admin else "normal", title, body],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        threading.Thread(target=_send, daemon=True).start()
+
+    def _notify_done(self, results: list) -> None:
+        """One popup at the end: how many hosts gave access, so a long run that
+        found nothing still tells you it finished."""
+        if not self.notify:
+            return
+        won = [r for r in results if getattr(r, "successes", None)]
+        creds = sum(len(r.successes) for r in won)
+        body = (f"{creds} login(s) on {len(won)} host(s)" if won
+                else "no valid logins")
+        def _send() -> None:
+            try:
+                subprocess.run(
+                    ["notify-send", "-a", "nxc_plus",
+                     "-u", "normal", "nxc_plus — scan complete", body],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        threading.Thread(target=_send, daemon=True).start()
 
     def _say(self, proto, ip, port, host, marker, msg, block_key: str = "") -> None:
         with self._progress_lock:
@@ -1517,6 +1590,11 @@ class NxcPlus:
                     with self.identity_lock:
                         live_ip = shared_identity["real_ip"] or target
                         live_host = shared_identity["hostname"] or target
+                    if not is_guest:
+                        with self._progress_lock:
+                            self._hits += 1
+                        self._notify_hit(live_host, live_ip, user or cred.user,
+                                         f"{proto.upper()} ({scope_label})", is_admin)
                     if show_progress:
                         self._say(proto, live_ip, port, live_host, "[+]", msg + sn, target)
                 elif marker in ("[-]", "[!]"):
@@ -2120,6 +2198,7 @@ class NxcPlus:
         if self.json_out:    self._write_json(results)
         if self.script_file: self._write_script(results)
         self._print_next_steps(results)
+        if not self._stop.is_set(): self._notify_done(results)
         return 130 if self._stop.is_set() else 0
 
     # ── host discovery pre-pass (CIDRs / large target sets) ────────────
@@ -2257,6 +2336,7 @@ class NxcPlus:
             if self.script_file: self._write_script(results)
             if not self._stop.is_set():
                 self._print_next_steps(results)
+                self._notify_done(results)
         return 130 if self._stop.is_set() else 0
 
     def _failed_result(self, target: str, exc: Exception) -> TargetResult:
@@ -2322,6 +2402,8 @@ class NxcPlus:
                               "DCs hunt SYSVOL GPP creds  (--no-enum to skip)")
         if self.timeout_skip:
             print_info("[*]", "timeout-skip: enabled — dead hosts skipped quickly")
+        if self.notify:
+            print_info("[*]", "desktop alerts: ON — popup on every hit  (--no-notify to silence)")
         # nxc creates --log with open(path, "x") behind an exists-check. With
         # fifteen nxc starting together, two can pass the check and the second
         # dies with FileExistsError. Create the file first; they all append.
@@ -2950,6 +3032,9 @@ def parse_args() -> argparse.Namespace:
     misc.add_argument("--no-deleg", action="store_true",
         help="Skip the automatic read-only AD enrichment (delegation / roastability "
              "/ MachineAccountQuota LDAP checks) that runs on a valid DC login.")
+    misc.add_argument("--no-notify", action="store_true",
+        help="Don't send a desktop popup on each hit / at the end. On by default "
+             "when notify-send and a display are present (silent over SSH with no X).")
 
     recon = p.add_argument_group("RECON (nmap service scan)")
     recon.add_argument("--no-nmap", action="store_true",
@@ -3087,6 +3172,7 @@ def main() -> int:
             spray=args.spray, spray_delay=args.spray_delay,
             auto_enum=not args.no_enum, timeout_skip=args.timeout_skip,
             deleg=not args.no_deleg, domain=args.domain,
+            notify=not args.no_notify,
             # --nmap-top N implies top-N scan (don't require --quick as well).
             # --quick alone keeps its default top-1000.
             nmap=not args.no_nmap,
