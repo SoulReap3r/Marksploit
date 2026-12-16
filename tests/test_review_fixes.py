@@ -689,3 +689,694 @@ class TestEtaAvailability:
         assert a.no_notify is True
         b = _parse(["-t", "10.0.0.1"])
         assert b.no_notify is False
+
+
+# ────────────────────────────────────────────────────────────────────────
+# --tunnel / --no-ad flags + lockout pre-flight (fast-vs-safe decision)
+# ────────────────────────────────────────────────────────────────────────
+
+class TestNewFlagsParsed:
+    def test_tunnel_and_no_ad_default_false(self):
+        a = _parse(["-t", "10.0.0.1"])
+        assert a.tunnel is False and a.no_ad is False
+
+    def test_tunnel_flag(self):
+        assert _parse(["-t", "10.0.0.1", "--tunnel"]).tunnel is True
+
+    def test_no_ad_flag(self):
+        assert _parse(["-t", "10.0.0.1", "--no-ad"]).no_ad is True
+
+
+class TestParseLockout:
+    def test_disabled_none(self):
+        thr, win = nxc_plus.NxcPlus._parse_lockout("Account Lockout Threshold: None")
+        assert thr == 0 and win is None
+
+    def test_disabled_zero(self):
+        thr, _ = nxc_plus.NxcPlus._parse_lockout("Account Lockout Threshold: 0")
+        assert thr == 0
+
+    def test_threshold_and_minute_window(self):
+        out = ("Account Lockout Threshold: 5\n"
+               "Reset Account Lockout Counter: 30 minute(s)")
+        thr, win = nxc_plus.NxcPlus._parse_lockout(out)
+        assert thr == 5 and win == 30
+
+    def test_hour_minute_window(self):
+        out = ("Account Lockout Threshold: 3\n"
+               "Account Lockout Window: 1 hour 5 minutes")
+        thr, win = nxc_plus.NxcPlus._parse_lockout(out)
+        assert thr == 3 and win == 65
+
+    def test_hms_window(self):
+        out = ("Account Lockout Threshold: 4\n"
+               "Reset Account Lockout Counter after: 0:30:00")
+        thr, win = nxc_plus.NxcPlus._parse_lockout(out)
+        assert thr == 4 and win == 30
+
+    def test_no_policy_found(self):
+        thr, win = nxc_plus.NxcPlus._parse_lockout("nothing useful here")
+        assert thr is None and win is None
+
+
+def _preflight_runner(monkeypatch, out, *, no_ad=False, spray=False,
+                      protocols=None, smb_open=True, timed=False):
+    r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+    r.no_ad = no_ad
+    r.recon_only = False
+    r.spray = spray
+    r.force_tunnel = False
+    r.no_port_probe = False
+    r.workers = 15
+    r._alive = None
+    r.protocols = protocols if protocols is not None else \
+        ["smb", "ldap", "winrm", "wmi", "mssql", "rdp"]
+    r._stop = threading.Event()
+    r.targets = ["10.0.0.1"]
+    r.creds = []
+    r.quiet = True
+    r.domain = None
+    r.log_file = "/tmp/nxc_plus_test.log"
+    r.spray_delay = 0
+    r._user_spray_delay = 0
+    r._policy_known = False
+    r._policy_attempts = 0
+    r._auto_no_ad = False
+    r._spray_single_proto = False
+    r._primary_proto = "smb"
+    calls = {"proc": 0}
+    monkeypatch.setattr(nxc_plus, "tcp_probe", lambda h, p, *a, **k: smb_open)
+    def fake_proc(cmd, timeout):
+        calls["proc"] += 1
+        return (out, "", timed)
+    r._run_proc = fake_proc
+    r._calls = calls
+    return r
+
+
+class TestLockoutPreflight:
+    def test_no_lockout_stays_parallel(self, monkeypatch):
+        r = _preflight_runner(monkeypatch, "Account Lockout Threshold: None")
+        r._lockout_preflight()
+        assert r.spray is False
+
+    def test_lockout_enables_spray(self, monkeypatch):
+        out = "Account Lockout Threshold: 10\nReset Account Lockout Counter: 30 minutes"
+        r = _preflight_runner(monkeypatch, out, protocols=["smb"])
+        r._lockout_preflight()
+        assert r.spray is True
+        assert r._spray_single_proto is False   # one proto open, no need to narrow
+
+    def test_low_threshold_forces_single_proto(self, monkeypatch):
+        # threshold 2, six AD protocols open -> one round of all of them would
+        # lock the account, so the pre-flight must fall back to 1 proto/round.
+        out = "Account Lockout Threshold: 2\nReset Account Lockout Counter: 30 minutes"
+        r = _preflight_runner(monkeypatch, out)
+        r._lockout_preflight()
+        assert r.spray is True
+        assert r._spray_single_proto is True
+        assert r._primary_proto == "smb"
+
+    def test_unreadable_policy_is_conservative(self, monkeypatch):
+        r = _preflight_runner(monkeypatch, "garbage, no policy here")
+        r._lockout_preflight()
+        assert r.spray is True
+        assert r.spray_delay >= nxc_plus.CONSERVATIVE_SPRAY_DELAY
+
+    def test_no_ad_skips_probe(self, monkeypatch):
+        r = _preflight_runner(monkeypatch, "Account Lockout Threshold: 5", no_ad=True)
+        r._lockout_preflight()
+        assert r.spray is False
+        assert r._calls["proc"] == 0            # never touched the network
+
+    def test_explicit_spray_not_overridden(self, monkeypatch):
+        r = _preflight_runner(monkeypatch, "Account Lockout Threshold: None", spray=True)
+        r._lockout_preflight()
+        assert r.spray is True
+        assert r._calls["proc"] == 0            # user already chose; no probe
+
+    def test_no_smb_in_scope_skips(self, monkeypatch):
+        r = _preflight_runner(monkeypatch, "Account Lockout Threshold: 5",
+                              protocols=["ssh", "ftp"])
+        r._lockout_preflight()
+        assert r.spray is False
+        assert r._calls["proc"] == 0
+
+    def test_no_smb_host_in_reach(self, monkeypatch):
+        r = _preflight_runner(monkeypatch, "Account Lockout Threshold: 5", smb_open=False)
+        r._lockout_preflight()
+        assert r.spray is False
+        assert r._calls["proc"] == 0
+
+
+def _full_runner(**over):
+    kw = dict(targets=["10.0.0.1"], users=["u"], passwords=["p"], hashes=[],
+              kerberos=False, protocols=["smb"], log_file="/tmp/x.log",
+              creds_file=None, json_out=None, save_file=None, script_file=None,
+              workers=15, target_workers=3, quiet=True, verbose=False, debug=False,
+              no_port_probe=False, extra_hash=None, spray=False, spray_delay=0,
+              auto_enum=False, timeout_skip=False)
+    kw.update(over)
+    return nxc_plus.NxcPlus(**kw)
+
+
+class TestTunnelFlags:
+    def test_construction_no_longer_caps(self):
+        # the tunnel cap now lives in _calibrate_link's fallback, not __init__,
+        # so construction alone leaves the requested concurrency untouched
+        r = _full_runner(force_tunnel=True, workers=15, target_workers=3)
+        try:
+            assert r.workers == 15 and r.target_workers == 3
+        finally:
+            r._nmap_pool.shutdown(wait=False)
+
+    def test_link_tunneled_forces_true(self, monkeypatch):
+        monkeypatch.setattr(nxc_plus, "_route_to", lambda ip: ("eth0", ""))
+        r = _full_runner(force_tunnel=True)
+        try:
+            assert r._link_tunneled("10.0.0.1") is True   # forced despite eth0
+        finally:
+            r._nmap_pool.shutdown(wait=False)
+
+    def test_no_calibrate_flag_parsed(self):
+        assert _parse(["-t", "10.0.0.1", "--no-calibrate"]).no_calibrate is True
+        assert _parse(["-t", "10.0.0.1"]).no_calibrate is False
+
+
+def _calib_runner(monkeypatch, *, force_tunnel=True, no_calibrate=False,
+                  tunneled=True, has_open_port=True, connect=None,
+                  workers=15, target_workers=3):
+    r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+    r.force_tunnel = force_tunnel
+    r.no_calibrate = no_calibrate
+    r.no_port_probe = False
+    r.targets = ["10.0.0.1"]
+    r.protocols = ["smb", "ldap"]
+    r._stop = threading.Event()
+    r.quiet = True
+    r.workers = workers
+    r.target_workers = target_workers
+    r.no_port_probe = False
+    r._alive = None
+    r._nmap_pool = nxc_plus.ThreadPoolExecutor(max_workers=2)
+    monkeypatch.setattr(nxc_plus.NxcPlus, "_tunneled", staticmethod(lambda ip: tunneled))
+    monkeypatch.setattr(nxc_plus, "probe_protocols",
+                        lambda t, protos, *a, **k: (["smb"] if has_open_port else []))
+    if connect is not None:
+        r._tcp_connect_time = connect
+    return r
+
+
+def _const(v):
+    return lambda host, port, timeout: v
+
+
+def _base_then(after):
+    # CAL_BASE_SAMPLES fast baseline connects, then a fixed value under load
+    calls = {"n": 0}
+    def f(host, port, timeout):
+        calls["n"] += 1
+        return 0.05 if calls["n"] <= nxc_plus.CAL_BASE_SAMPLES else after
+    return f
+
+
+class TestLinkCalibration:
+    def test_skipped_when_not_tunneled(self, monkeypatch):
+        r = _calib_runner(monkeypatch, force_tunnel=False, tunneled=False,
+                          connect=_const(0.05))
+        try:
+            r._calibrate_link()
+            assert r.workers == 15 and r.target_workers == 3   # untouched on LAN
+        finally:
+            r._nmap_pool.shutdown(wait=False)
+
+    def test_no_calibrate_applies_fixed_cap(self, monkeypatch):
+        r = _calib_runner(monkeypatch, no_calibrate=True, connect=_const(0.05))
+        try:
+            r._calibrate_link()
+            assert r.workers == nxc_plus.TUNNEL_WORKERS_CAP
+            assert r.target_workers == nxc_plus.TUNNEL_TARGET_CAP
+        finally:
+            r._nmap_pool.shutdown(wait=False)
+
+    def test_no_open_port_falls_back_to_cap(self, monkeypatch):
+        r = _calib_runner(monkeypatch, has_open_port=False, connect=_const(0.05))
+        try:
+            r._calibrate_link()
+            assert r.workers == nxc_plus.TUNNEL_WORKERS_CAP
+            assert r.target_workers == nxc_plus.TUNNEL_TARGET_CAP
+        finally:
+            r._nmap_pool.shutdown(wait=False)
+
+    def test_fast_link_climbs_back_toward_normal(self, monkeypatch):
+        # every connect fast -> knee reaches the top level -> near-normal fan-out
+        r = _calib_runner(monkeypatch, connect=_const(0.05))
+        try:
+            r._calibrate_link()
+            # knee=32 -> target_workers=min(3,8)=3, workers=min(15,32//3=10)=10
+            assert r.target_workers == 3 and r.workers == 10
+        finally:
+            r._nmap_pool.shutdown(wait=False)
+
+    def test_lossy_link_throttles_to_one_target(self, monkeypatch):
+        # baseline ok, then total loss under concurrency -> knee 0 -> 1 x 2
+        r = _calib_runner(monkeypatch, connect=_base_then(None))
+        try:
+            r._calibrate_link()
+            assert r.target_workers == 1 and r.workers == 2
+        finally:
+            r._nmap_pool.shutdown(wait=False)
+
+    def test_slow_under_load_also_throttles(self, monkeypatch):
+        # baseline fast, but p95 balloons past budget under load -> throttle
+        r = _calib_runner(monkeypatch, connect=_base_then(2.0))
+        try:
+            r._calibrate_link()
+            assert r.target_workers == 1 and r.workers == 2
+        finally:
+            r._nmap_pool.shutdown(wait=False)
+
+    def test_never_exceeds_requested_ceiling(self, monkeypatch):
+        # a great link must never raise concurrency above what the user asked for
+        r = _calib_runner(monkeypatch, connect=_const(0.05),
+                          workers=4, target_workers=1)
+        try:
+            r._calibrate_link()
+            assert r.workers <= 4 and r.target_workers <= 1
+        finally:
+            r._nmap_pool.shutdown(wait=False)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Mid-spray policy re-check: read the real policy once a cred lands and retune
+# ────────────────────────────────────────────────────────────────────────
+
+def _recheck_runner(monkeypatch, out, *, user_delay=2, spray_delay=2,
+                    single_proto=False, protocols=None, timed=False):
+    r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+    r.spray = True
+    r.protocols = protocols if protocols is not None else ["smb", "ldap", "winrm"]
+    r._stop = threading.Event()
+    r.quiet = True
+    r.domain = None
+    r.log_file = "/tmp/nxc_plus_test.log"
+    r.spray_delay = spray_delay
+    r._user_spray_delay = user_delay
+    r._policy_known = False
+    r._policy_attempts = 0
+    r._spray_single_proto = single_proto
+    r._primary_proto = "smb"
+    calls = {"proc": 0}
+    def fake_proc(cmd, timeout):
+        calls["proc"] += 1
+        return (out, "", timed)
+    r._run_proc = fake_proc
+    r._calls = calls
+    return r
+
+
+def _hit(local_auth=False, auth=nxc_plus.AuthType.HASH):
+    return nxc_plus.Success(protocol="smb", local_auth=local_auth, domain="",
+                            user="svc_admin", secret="aad3b...:31d6c...",
+                            auth_type=auth, is_admin=True)
+
+
+class TestPolicyRecheck:
+    def test_no_lockout_drops_delay_to_user_floor(self, monkeypatch):
+        r = _recheck_runner(monkeypatch, "Account Lockout Threshold: None",
+                            user_delay=0, spray_delay=2, single_proto=True)
+        r._recheck_policy_with_cred(_hit(), "10.0.0.1", rounds_left=20)
+        assert r._policy_known is True
+        assert r.spray_delay == 0            # relaxed from the conservative guess
+        assert r._spray_single_proto is False
+
+    def test_lockout_sets_cadence(self, monkeypatch):
+        out = "Account Lockout Threshold: 10\nReset Account Lockout Counter: 30 minutes"
+        r = _recheck_runner(monkeypatch, out, user_delay=0, spray_delay=2,
+                            protocols=["smb"])
+        r._recheck_policy_with_cred(_hit(), "10.0.0.1", rounds_left=5)
+        assert r._policy_known is True
+        assert r.spray is True
+        # 5 rounds, 1 proto, allowed 9 -> all fit the window -> no delay
+        assert r.spray_delay == 0
+
+    def test_unreadable_does_not_latch_so_later_hits_retry(self, monkeypatch):
+        # a non-admin hit can't read the policy -> leave _policy_known False so a
+        # later admin/Pwn3d hit still gets to retune (the real-run bug)
+        r = _recheck_runner(monkeypatch, "no policy here", spray_delay=2)
+        r._recheck_policy_with_cred(_hit(), "10.0.0.1", rounds_left=10)
+        assert r._policy_known is False       # NOT latched — door open for a later hit
+        assert r._policy_attempts == 1
+        assert r.spray_delay == 2             # untouched, stays safe
+
+    def test_later_admin_hit_reads_after_nonadmin_failed(self, monkeypatch):
+        # first (non-admin) read fails -> no latch; second read (admin) succeeds
+        outs = iter(["no policy here", "Account Lockout Threshold: None"])
+        r = _recheck_runner(monkeypatch, "", user_delay=0, spray_delay=2)
+        r._run_proc = lambda cmd, timeout: (next(outs), "", False)
+        r._recheck_policy_with_cred(_hit(), "10.0.0.1", rounds_left=10)   # non-admin, fails
+        assert r._policy_known is False
+        r._recheck_policy_with_cred(_hit(), "10.0.0.1", rounds_left=10)   # admin, reads
+        assert r._policy_known is True
+        assert r.spray_delay == 0             # no lockout -> dropped to user floor
+        assert r._policy_attempts == 2
+
+    def test_never_paces_below_user_floor(self, monkeypatch):
+        # user explicitly asked for 5s between rounds; a no-lockout read must
+        # not drop below that
+        r = _recheck_runner(monkeypatch, "Account Lockout Threshold: 0",
+                            user_delay=5, spray_delay=5)
+        r._recheck_policy_with_cred(_hit(), "10.0.0.1", rounds_left=3)
+        assert r.spray_delay == 5
+
+    def test_local_auth_hit_uses_local_flag(self, monkeypatch):
+        seen = {}
+        def fake_proc(cmd, timeout):
+            seen["cmd"] = cmd
+            return ("Account Lockout Threshold: None", "", False)
+        r = _recheck_runner(monkeypatch, "")
+        r._run_proc = fake_proc
+        r._recheck_policy_with_cred(_hit(local_auth=True), "10.0.0.1", rounds_left=5)
+        assert "--local-auth" in seen["cmd"] and "--pass-pol" in seen["cmd"]
+
+    def test_hash_hit_uses_H_flag(self, monkeypatch):
+        seen = {}
+        def fake_proc(cmd, timeout):
+            seen["cmd"] = cmd
+            return ("Account Lockout Threshold: None", "", False)
+        r = _recheck_runner(monkeypatch, "")
+        r._run_proc = fake_proc
+        r._recheck_policy_with_cred(_hit(auth=nxc_plus.AuthType.HASH), "10.0.0.1", 5)
+        assert "-H" in seen["cmd"] and "-p" not in seen["cmd"]
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Tunnel-tolerant probing: a dropped SYN must not hide a live port
+# ────────────────────────────────────────────────────────────────────────
+
+class _FakeConn:
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+
+class TestTunnelProbeRetry:
+    def test_tcp_probe_retries_until_success(self, monkeypatch):
+        calls = {"n": 0}
+        def flaky(addr, timeout):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise OSError("dropped SYN")
+            return _FakeConn()
+        monkeypatch.setattr(nxc_plus.socket, "create_connection", flaky)
+        assert nxc_plus.tcp_probe("10.0.0.1", 445, 1.0, retries=3) is True
+        assert calls["n"] == 3
+
+    def test_tcp_probe_gives_up_after_retries(self, monkeypatch):
+        monkeypatch.setattr(nxc_plus.socket, "create_connection",
+                            lambda addr, timeout: (_ for _ in ()).throw(OSError("x")))
+        assert nxc_plus.tcp_probe("10.0.0.1", 445, 1.0, retries=3) is False
+
+    def test_tcp_probe_default_is_single_attempt(self, monkeypatch):
+        calls = {"n": 0}
+        def fail(addr, timeout):
+            calls["n"] += 1
+            raise OSError("x")
+        monkeypatch.setattr(nxc_plus.socket, "create_connection", fail)
+        assert nxc_plus.tcp_probe("10.0.0.1", 445) is False
+        assert calls["n"] == 1            # unchanged default behaviour
+
+    def test_probe_kw_tunneled_vs_lan(self, monkeypatch):
+        r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        r.force_tunnel = False
+        r.targets = ["10.0.0.1"]
+        monkeypatch.setattr(nxc_plus.NxcPlus, "_tunneled", staticmethod(lambda ip: True))
+        assert r._probe_kw() == {"timeout": 3.0, "retries": 3}
+        monkeypatch.setattr(nxc_plus.NxcPlus, "_tunneled", staticmethod(lambda ip: False))
+        assert r._probe_kw() == {}
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Shared, cached discovery — one pass feeds calibration, pre-flight and spray
+# ────────────────────────────────────────────────────────────────────────
+
+class TestLiveHostsCache:
+    def _runner(self, monkeypatch, result_map, no_port_probe=False):
+        r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        r._alive = None
+        r.no_port_probe = no_port_probe
+        r.quiet = True
+        r.workers = 15
+        r.force_tunnel = False
+        r._stop = threading.Event()
+        r.targets = list(result_map.keys())
+        r.protocols = ["smb", "ldap"]
+        calls = {"n": 0}
+        def fake_probe(t, protos, *a, **k):
+            calls["n"] += 1
+            return list(result_map[t])
+        monkeypatch.setattr(nxc_plus, "probe_protocols", fake_probe)
+        monkeypatch.setattr(nxc_plus.NxcPlus, "_tunneled", staticmethod(lambda ip: False))
+        r._calls = calls
+        return r
+
+    def test_only_live_hosts_kept(self, monkeypatch):
+        r = self._runner(monkeypatch,
+                         {"10.0.0.1": ["smb"], "10.0.0.2": [], "10.0.0.3": ["ldap"]})
+        assert set(r._live_hosts()) == {"10.0.0.1", "10.0.0.3"}
+
+    def test_cached_not_reprobed(self, monkeypatch):
+        r = self._runner(monkeypatch, {"10.0.0.1": ["smb"]})
+        r._live_hosts()
+        n1 = r._calls["n"]
+        r._live_hosts(); r._live_hosts()
+        assert r._calls["n"] == n1          # cached — calibration/pre-flight/spray share it
+
+    def test_no_port_probe_assumes_all_without_probing(self, monkeypatch):
+        r = self._runner(monkeypatch, {"10.0.0.1": [], "10.0.0.2": []}, no_port_probe=True)
+        assert r._live_hosts() == {"10.0.0.1": ["smb", "ldap"], "10.0.0.2": ["smb", "ldap"]}
+        assert r._calls["n"] == 0
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Dead-pivot diagnosis: a DOWN tunnel interface is named, not a generic fail
+# ────────────────────────────────────────────────────────────────────────
+
+class TestPivotDownDiagnosis:
+    def _iface(self, tmp_path, monkeypatch, dev, state, tun=False):
+        (tmp_path / dev).mkdir()
+        (tmp_path / dev / "operstate").write_text(state + "\n")
+        if tun:   # a kernel TUN device is marked with tun_flags (ligolo etc.)
+            (tmp_path / dev / "tun_flags").write_text("0x1001\n")
+        monkeypatch.setattr(nxc_plus, "_SYS_NET", str(tmp_path))
+
+    def test_iface_down_true_only_for_down(self, tmp_path, monkeypatch):
+        self._iface(tmp_path, monkeypatch, "int_tun", "down")
+        assert nxc_plus._iface_down("int_tun") is True
+
+    def test_iface_unknown_is_not_down(self, tmp_path, monkeypatch):
+        # TUN devices report 'unknown' when up — must not false-positive
+        self._iface(tmp_path, monkeypatch, "tun0", "unknown")
+        assert nxc_plus._iface_down("tun0") is False
+
+    def test_iface_up_is_not_down(self, tmp_path, monkeypatch):
+        self._iface(tmp_path, monkeypatch, "eth0", "up")
+        assert nxc_plus._iface_down("eth0") is False
+
+    def test_iface_missing_is_not_down(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(nxc_plus, "_SYS_NET", str(tmp_path))
+        assert nxc_plus._iface_down("ghost0") is False
+
+    def test_unreachable_msg_names_down_pivot(self, tmp_path, monkeypatch):
+        self._iface(tmp_path, monkeypatch, "int_tun", "down", tun=True)
+        monkeypatch.setattr(nxc_plus, "_route_to", lambda ip: ("int_tun", ""))
+        r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        r.targets = ["10.10.178.140"]
+        msg = r._unreachable_msg()
+        assert "int_tun" in msg and "DOWN" in msg and "pivot tunnel" in msg
+
+    def test_unreachable_msg_pings_when_iface_up(self, tmp_path, monkeypatch):
+        # iface up, not a down pivot -> fall back to ping and report (no longer
+        # the old generic "no reachable targets")
+        self._iface(tmp_path, monkeypatch, "eth0", "up")
+        monkeypatch.setattr(nxc_plus, "_route_to", lambda ip: ("eth0", ""))
+        monkeypatch.setattr(nxc_plus.NxcPlus, "_ping", staticmethod(lambda h: False))
+        r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        r.targets = ["10.0.0.1"]
+        m = r._unreachable_msg()
+        assert "no ping" in m and "DOWN" not in m
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Spray nmap depth: top-N on all, full only on hit hosts; --deep = full all
+# ────────────────────────────────────────────────────────────────────────
+
+class TestSprayNmapDepth:
+    def _runner(self, *, deep=False, explicit=False, nmap=True, quiet=True):
+        r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        r.nmap = nmap
+        r.deep = deep
+        r._nmap_depth_explicit = explicit
+        r.nmap_full = True
+        r.nmap_top = 1000
+        r._spray_full_on_hit = False
+        r.quiet = quiet
+        return r
+
+    def test_default_spray_uses_top5000_and_upgrades_hits(self):
+        r = self._runner()
+        r._apply_spray_nmap_default()
+        assert r.nmap_full is False
+        assert r.nmap_top == nxc_plus.NMAP_SPRAY_QUICK_TOP == 5000
+        assert r._spray_full_on_hit is True
+
+    def test_deep_keeps_full_everywhere(self):
+        r = self._runner(deep=True)
+        r._apply_spray_nmap_default()
+        assert r.nmap_full is True          # untouched
+        assert r._spray_full_on_hit is False
+
+    def test_explicit_depth_opts_out(self):
+        r = self._runner(explicit=True)     # user passed --quick / --nmap-top / --ports
+        r._apply_spray_nmap_default()
+        assert r._spray_full_on_hit is False
+        assert r.nmap_top == 1000           # their choice kept
+
+    def test_no_nmap_noop(self):
+        r = self._runner(nmap=False)
+        r._apply_spray_nmap_default()
+        assert r._spray_full_on_hit is False
+
+    def test_deep_and_full_flags_parsed(self):
+        assert _parse(["-t", "10.0.0.1", "--deep"]).deep is True
+        assert _parse(["-t", "10.0.0.1"]).deep is False
+        assert _parse(["-t", "10.0.0.1", "--full"]).full is True
+
+
+def _nmap_cmds(monkeypatch, *, full_override, nmap_full, portlist=""):
+    r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+    r.nmap_portlist = portlist
+    r.nmap_full = nmap_full
+    r.nmap_top = 5000
+    r.nmap_rate = 5000
+    r.nmap_timeout = 300
+    r.force_tunnel = False
+    monkeypatch.setattr(nxc_plus, "_route_to", lambda ip: ("eth0", ""))
+    caps = []
+    r._run_proc = lambda cmd, timeout: (caps.append(cmd) or ("", "", False))
+    r._nmap_scan("10.0.0.1", full=full_override)
+    return caps
+
+
+class TestNmapFullOverride:
+    def test_override_forces_all_ports_despite_topN(self, monkeypatch):
+        caps = _nmap_cmds(monkeypatch, full_override=True, nmap_full=False)
+        assert any("-p-" in c for c in caps)            # full sweep, not --top-ports
+        assert not any("--top-ports" in c for c in caps)
+
+    def test_override_forces_all_ports_despite_portlist(self, monkeypatch):
+        caps = _nmap_cmds(monkeypatch, full_override=True, nmap_full=False, portlist="80,443")
+        assert any("-p-" in c for c in caps)            # ignores the portlist
+        assert not any("80,443" in c for c in caps)
+
+    def test_no_override_uses_topN(self, monkeypatch):
+        caps = _nmap_cmds(monkeypatch, full_override=None, nmap_full=False)
+        assert any("--top-ports" in c for c in caps)    # the quick sweep
+        assert not any("-p-" in c for c in caps)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Exam-VPN (tun0) auto-skips the lockout dance; ping-fallback diagnosis
+# ────────────────────────────────────────────────────────────────────────
+
+def _vpn_runner(monkeypatch, dev, *, no_ad=False, spray=False, user_delay=0,
+                creds=(("u", "p"),), tun=False, tmp_path=None):
+    r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+    r.targets = ["10.10.178.140"]
+    r.no_ad = no_ad
+    r._auto_no_ad = False
+    r.spray = spray
+    r.spray_delay = 0
+    r._user_spray_delay = user_delay
+    r._policy_known = False
+    r.recon_only = False
+    r.creds = list(creds)
+    r.quiet = True
+    if tun and tmp_path is not None:   # mark dev as a TUN device (ligolo pivot)
+        (tmp_path / dev).mkdir()
+        (tmp_path / dev / "tun_flags").write_text("0x1001\n")
+        monkeypatch.setattr(nxc_plus, "_SYS_NET", str(tmp_path))
+    monkeypatch.setattr(nxc_plus, "_route_to", lambda ip: (dev, ""))
+    return r
+
+
+class TestOscpLinkTune:
+    def test_tun0_enables_fast_spray(self, monkeypatch):
+        r = _vpn_runner(monkeypatch, "tun0")
+        r._tune_for_oscp_link()
+        assert r.spray is True and r.spray_delay == 0 and r._policy_known is True
+
+    def test_pivot_enables_fast_spray(self, monkeypatch, tmp_path):
+        r = _vpn_runner(monkeypatch, "int_tun", tun=True, tmp_path=tmp_path)  # ligolo
+        r._tune_for_oscp_link()
+        assert r.spray is True and r.spray_delay == 0 and r._policy_known is True
+
+    def test_lan_keeps_lockout_aware(self, monkeypatch):
+        r = _vpn_runner(monkeypatch, "eth0")
+        r._tune_for_oscp_link()
+        assert r.spray is False and r._policy_known is False
+
+    def test_explicit_delay_respected(self, monkeypatch):
+        r = _vpn_runner(monkeypatch, "tun0", user_delay=5)
+        r._tune_for_oscp_link()
+        assert r.spray is False                      # user wants pacing; leave it
+
+    def test_no_ad_respected(self, monkeypatch):
+        r = _vpn_runner(monkeypatch, "tun0", no_ad=True)
+        r._tune_for_oscp_link()
+        assert r.spray is False                      # --no-ad -> hosts-first parallel
+
+    def test_recon_only_untouched(self, monkeypatch):
+        r = _vpn_runner(monkeypatch, "tun0", creds=())
+        r.recon_only = True
+        r._tune_for_oscp_link()
+        assert r.spray is False
+
+
+def _unreach_runner(monkeypatch, dev, *, down=False, pingable=False, pivot_tun=False, tmp_path=None):
+    if tmp_path is not None and dev:
+        (tmp_path / dev).mkdir()
+        (tmp_path / dev / "operstate").write_text(("down" if down else "up") + "\n")
+        if pivot_tun:
+            (tmp_path / dev / "tun_flags").write_text("0x1001\n")
+        monkeypatch.setattr(nxc_plus, "_SYS_NET", str(tmp_path))
+    monkeypatch.setattr(nxc_plus, "_route_to", lambda ip: (dev, ""))
+    monkeypatch.setattr(nxc_plus.NxcPlus, "_ping", staticmethod(lambda h: pingable))
+    r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+    r.targets = ["10.10.178.140"]
+    return r
+
+
+class TestUnreachableDiagnosis:
+    def test_no_route(self, monkeypatch):
+        r = _unreach_runner(monkeypatch, "")
+        assert "no route to 10.10.178.140" in r._unreachable_msg()
+
+    def test_down_pivot_named(self, monkeypatch, tmp_path):
+        r = _unreach_runner(monkeypatch, "int_tun", down=True, pivot_tun=True, tmp_path=tmp_path)
+        m = r._unreachable_msg()
+        assert "int_tun" in m and "DOWN" in m and "pivot tunnel" in m
+
+    def test_up_but_filtered_when_ping_replies(self, monkeypatch, tmp_path):
+        r = _unreach_runner(monkeypatch, "eth0", down=False, pingable=True, tmp_path=tmp_path)
+        m = r._unreachable_msg()
+        assert "replies to ping" in m and "UP" in m
+
+    def test_no_ping_reply_host_down(self, monkeypatch, tmp_path):
+        r = _unreach_runner(monkeypatch, "eth0", down=False, pingable=False, tmp_path=tmp_path)
+        m = r._unreachable_msg()
+        assert "no ping" in m and "down" in m.lower()
+
+    def test_pivot_ping_caveat(self, monkeypatch, tmp_path):
+        r = _unreach_runner(monkeypatch, "int_tun", down=False, pingable=False,
+                            pivot_tun=True, tmp_path=tmp_path)
+        assert "doesn't cross a pivot" in r._unreachable_msg()
