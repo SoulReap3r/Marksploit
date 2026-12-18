@@ -254,6 +254,7 @@ class TestNmapRateScaling:
         runner.nmap_top = nmap_top
         runner.nmap_rate = 5000
         runner.nmap_timeout = 300
+        runner._nmap_depth_explicit = True   # user chose --nmap-top: keep the top-N branch
         captured = []
         runner._run_proc = lambda cmd, timeout: (captured.append(cmd) or ("", "", False))
         runner._nmap_scan("10.0.0.1")
@@ -1252,14 +1253,16 @@ class TestSprayNmapDepth:
         assert _parse(["-t", "10.0.0.1", "--full"]).full is True
 
 
-def _nmap_cmds(monkeypatch, *, full_override, nmap_full, portlist=""):
+def _nmap_cmds(monkeypatch, *, full_override, nmap_full, portlist="",
+               explicit=False, tun=False):
     r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
     r.nmap_portlist = portlist
     r.nmap_full = nmap_full
     r.nmap_top = 5000
     r.nmap_rate = 5000
     r.nmap_timeout = 300
-    r.force_tunnel = False
+    r.force_tunnel = tun
+    r._nmap_depth_explicit = explicit
     monkeypatch.setattr(nxc_plus, "_route_to", lambda ip: ("eth0", ""))
     caps = []
     r._run_proc = lambda cmd, timeout: (caps.append(cmd) or ("", "", False))
@@ -1278,9 +1281,21 @@ class TestNmapFullOverride:
         assert any("-p-" in c for c in caps)            # ignores the portlist
         assert not any("80,443" in c for c in caps)
 
-    def test_no_override_uses_topN(self, monkeypatch):
+    def test_lan_default_upgrades_to_full_pdash(self, monkeypatch):
+        # LAN + spray top-N default (not explicit) -> full -p- two-stage, so no
+        # non-standard port is missed; not the bounded --top-ports
         caps = _nmap_cmds(monkeypatch, full_override=None, nmap_full=False)
-        assert any("--top-ports" in c for c in caps)    # the quick sweep
+        assert any("-p-" in c for c in caps)
+        assert not any("--top-ports" in c for c in caps)
+
+    def test_explicit_depth_keeps_topN(self, monkeypatch):
+        caps = _nmap_cmds(monkeypatch, full_override=None, nmap_full=False, explicit=True)
+        assert any("--top-ports" in c for c in caps)    # user chose --quick/--nmap-top
+        assert not any("-p-" in c for c in caps)
+
+    def test_tunnel_keeps_topN(self, monkeypatch):
+        caps = _nmap_cmds(monkeypatch, full_override=None, nmap_full=False, tun=True)
+        assert any("--top-ports" in c for c in caps)    # lossy pivot: bounded, not -p-
         assert not any("-p-" in c for c in caps)
 
 
@@ -1605,3 +1620,42 @@ class TestReuseLockoutGuard:
         cmds = [c.args[0] for c in r._run_proc.call_args_list]
         assert any("--local-auth" in cmd for cmd in cmds)
         assert any("-d" in cmd and "CORP" in cmd for cmd in cmds)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# service_hint: a -sV service on a non-standard port still gets its playbook
+# ────────────────────────────────────────────────────────────────────────
+
+class TestServiceHint:
+    def test_smb_microsoft_ds(self):
+        h = nxc_plus.service_hint("microsoft-ds")
+        assert h and "{port}" in h and "nxc smb" in h and "--port {port}" in h
+
+    def test_mssql(self):
+        assert "mssql" in (nxc_plus.service_hint("ms-sql-s") or "").lower()
+
+    def test_rdp_ms_wbt(self):
+        assert "rdp" in (nxc_plus.service_hint("ms-wbt-server") or "").lower()
+
+    def test_ldaps_before_ldap(self):
+        # ldapssl must match the ldaps template, not the plain ldap one
+        assert "ldaps" in (nxc_plus.service_hint("ldapssl") or "").lower()
+
+    def test_ssh_on_odd_port(self):
+        assert "ssh" in (nxc_plus.service_hint("ssh") or "").lower()
+
+    def test_case_insensitive(self):
+        assert nxc_plus.service_hint("MS-SQL-S") is not None
+
+    def test_http_is_not_here(self):
+        # web is handled by web_hint, not service_hint
+        assert nxc_plus.service_hint("http") is None
+
+    def test_unknown_service_none(self):
+        assert nxc_plus.service_hint("totally-unknown-xyz") is None
+
+    def test_port_substitution(self):
+        # the {port} placeholder fills with the real odd port
+        tmpl = nxc_plus.service_hint("microsoft-ds")
+        filled = tmpl.replace("{ip}", "10.0.0.1").replace("{port}", "4445")
+        assert "4445" in filled and "{port}" not in filled

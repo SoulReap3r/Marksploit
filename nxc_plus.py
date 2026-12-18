@@ -173,6 +173,51 @@ PORT_HINTS = {
     27017:"mongodb: mongosh mongodb://{ip}  (often no auth); show dbs",
 }
 
+# nmap -sV service name (substring, lower-cased) -> next-step for that service on
+# a NON-STANDARD port. {port} is the actual open port. Lets a service on an odd
+# port (SMB on 4445, mssql on 14330, ssh on 2222 ...) still get its playbook line
+# instead of just a bare "port open" — the whole point of running -sV.
+SERVICE_HINTS = [
+    ("microsoft-ds", "SMB on {port}: nxc smb {ip} --port {port} --shares; smbclient -L //{ip} -N -p {port}"),
+    ("netbios-ssn",  "SMB on {port}: nxc smb {ip} --port {port} --shares"),
+    ("ms-sql",       "mssql on {port}: nxc mssql {ip} --port {port}; impacket-mssqlclient {user}:{pass}@{ip} -port {port}  (try sa)"),
+    ("ms-wbt",       "RDP on {port}: nxc rdp {ip} --port {port}; xfreerdp /v:{ip}:{port} /u:{user} /p:{pass} +clipboard"),
+    ("winrm",        "winrm on {port}: nxc winrm {ip} --port {port}"),
+    ("wsman",        "winrm on {port}: nxc winrm {ip} --port {port}"),
+    ("ldapssl",      "ldaps on {port}: nxc ldap {ip} --port {port}; ldapsearch -x -H ldaps://{ip}:{port}"),
+    ("ldap",         "ldap on {port}: nxc ldap {ip} --port {port}; ldapsearch -x -H ldap://{ip}:{port} -s base namingcontexts"),
+    ("vnc",          "vnc on {port}: nxc vnc {ip} --port {port}; vncviewer {ip}::{port}"),
+    ("ssh",          "ssh on {port}: ssh -p {port} {user}@{ip}; hydra -L u -P p ssh://{ip}:{port}"),
+    ("ftp",          "ftp on {port}: ftp {ip} {port}  (try anonymous:anonymous)"),
+    ("oracle",       "oracle TNS on {port}: odat all -s {ip} -p {port}"),
+    ("mariadb",      "mysql/mariadb on {port}: mysql -h {ip} -P {port} -u root"),
+    ("mysql",        "mysql on {port}: mysql -h {ip} -P {port} -u root"),
+    ("postgres",     "postgres on {port}: psql -h {ip} -p {port} -U postgres"),
+    ("mongod",       "mongodb on {port}: mongosh mongodb://{ip}:{port}  (often no auth)"),
+    ("redis",        "redis on {port}: redis-cli -h {ip} -p {port}  (try CONFIG GET dir)"),
+    ("memcache",     "memcached on {port}: nc {ip} {port} then 'stats'/'version'"),
+    ("smtp",         "smtp on {port}: smtp-user-enum -M VRFY -U users.txt -t {ip} -p {port}"),
+    ("snmp",         "snmp on {port}: snmpwalk -v2c -c public {ip}:{port}  (try public/private)"),
+    ("telnet",       "telnet on {port}: telnet {ip} {port}  (cleartext, grab banner)"),
+    ("rsync",        "rsync on {port}: rsync -av --list-only rsync://{ip}:{port}/"),
+    ("rpcbind",      "rpcbind on {port}: rpcinfo {ip}; showmount -e {ip}"),
+    ("nfs",          "nfs on {port}: showmount -e {ip}; mount -t nfs {ip}:/ /mnt"),
+    ("kerberos",     "kerberos on {port} = DC: kerbrute userenum --dc {ip} -d {domain} names.txt; AS-REP roast"),
+    ("msrpc",        "msrpc on {port}: impacket-rpcdump {ip} | grep -i ncacn"),
+]
+
+
+def service_hint(svc: str) -> str | None:
+    """Match an nmap -sV service name to a next-step template (or None). Lets a
+    service on a non-standard port get its playbook line via the service, not the
+    port number."""
+    s = (svc or "").lower()
+    for key, tmpl in SERVICE_HINTS:
+        if key in s:
+            return tmpl
+    return None
+
+
 DEFAULT_WORKERS          = 15
 DEFAULT_TARGET_WORKERS   = 3
 NETEXEC_TIMEOUT          = 30
@@ -994,19 +1039,29 @@ def print_target_block(result: TargetResult, extra_hash: str|None,
         authed_ports = {PROTOCOL_PORTS[s.protocol] for s in result.successes if s.protocol in PROTOCOL_PORTS}
         if any(s.protocol == "smb" for s in result.successes):
             authed_ports |= {139, 445}
-        hints = [(p, PORT_HINTS[p] if p in PORT_HINTS
-                  else web_hint(p, tls=("ssl" in svc or "https" in svc)))
-                 for p, svc, _ in result.nmap_ports
-                 if p not in authed_ports and (p in PORT_HINTS or "http" in (svc or "").lower())]
+        hints = []
+        for p, svc, _ in result.nmap_ports:
+            if p in authed_ports:
+                continue
+            sl = (svc or "").lower()
+            if p in PORT_HINTS:                       # known standard port
+                hints.append((p, PORT_HINTS[p]))
+            elif "http" in sl:                        # web on any port (incl. odd)
+                hints.append((p, web_hint(p, tls=("ssl" in sl or "https" in sl))))
+            else:                                     # odd port: match by -sV service
+                sh = service_hint(svc)
+                if sh:
+                    hints.append((p, sh))
         if hints:
             win = next((s for s in result.successes if not s.is_guest), None)
             dom = result.domain or "<domain>"
             usr = (win.user if win else "") or "<user>"
             pw  = (win.secret if (win and not win.is_hash) else "") or "<pass>"
-            fill = lambda h: (h.replace("{ip}", ip).replace("{domain}", dom)
-                               .replace("{user}", usr).replace("{pass}", pw))
+            fill = lambda p, h: (h.replace("{ip}", ip).replace("{port}", str(p))
+                                  .replace("{domain}", dom).replace("{user}", usr)
+                                  .replace("{pass}", pw))
             _section("NEXT: UNCRACKED PORTS", "recon on what no cred opened")
-            _print_port_hints([(p, fill(h)) for p, h in hints])
+            _print_port_hints([(p, fill(p, h)) for p, h in hints])
 
     if result.anon_smb and not result.successes:
         _section("NEXT: NULL SESSION", "SMB answers without a password")
@@ -1738,6 +1793,13 @@ class NxcPlus:
         use_portlist = self.nmap_portlist if full is None else ""
         use_full     = self.nmap_full if full is None else full
         tunneled = self._link_tunneled(ip)
+        # Direct link: a full -p- SYN sweep is cheap, so upgrade the bounded top-N
+        # default to the two-stage all-ports scan there — no non-standard port
+        # slips through. A lossy tunnel keeps top-N (a hit host still forces full
+        # via full=True); an explicit --quick/--nmap-top is respected.
+        if (full is None and not use_portlist and not use_full and not tunneled
+                and not getattr(self, "_nmap_depth_explicit", False)):
+            use_full = True
         timing = ["-T3", "--max-retries", "2"] if tunneled else ["-T4"]
         # --min-rate only on a direct LAN with a bounded sweep: it forces a
         # send floor that drops packets over a tunnel, and is already unsafe
