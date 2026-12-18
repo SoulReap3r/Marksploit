@@ -1223,11 +1223,11 @@ class TestSprayNmapDepth:
         r.quiet = quiet
         return r
 
-    def test_default_spray_uses_top5000_and_upgrades_hits(self):
+    def test_default_spray_uses_quick_top_and_upgrades_hits(self):
         r = self._runner()
         r._apply_spray_nmap_default()
         assert r.nmap_full is False
-        assert r.nmap_top == nxc_plus.NMAP_SPRAY_QUICK_TOP == 5000
+        assert r.nmap_top == nxc_plus.NMAP_SPRAY_QUICK_TOP == 30000
         assert r._spray_full_on_hit is True
 
     def test_deep_keeps_full_everywhere(self):

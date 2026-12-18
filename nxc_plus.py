@@ -240,7 +240,7 @@ LOCKOUT_SAFE_MARGIN      = 1     # stay this many attempts below the lockout thr
 LOCKOUT_DEFAULT_WINDOW   = 30    # minutes to assume when a policy is read but its window isn't
 CONSERVATIVE_SPRAY_DELAY = 1     # floor between rounds when the policy can't be read
 CONSERVATIVE_ASSUMED_THRESHOLD = 3  # lockout threshold to assume when the policy is unreadable
-NMAP_SPRAY_QUICK_TOP     = 5000  # spray's default nmap depth (top-N); hit hosts upgrade to full
+NMAP_SPRAY_QUICK_TOP     = 30000  # spray's default nmap depth (top-N); hit hosts upgrade to full 65535
 WORDLIST                 = "/usr/share/wordlists/rockyou.txt"
 HOME                     = os.path.expanduser("~")   # for RDP /drive share, not hardcoded
 # Default Windows shares — seeing these tells you nothing. ANYTHING else that is
@@ -2252,7 +2252,7 @@ class NxcPlus:
     def _tune_for_oscp_link(self) -> None:
         """OSCP links — the exam VPN (tun0) AND the ligolo pivots to the internal
         AD — have no account lockout. So don't throttle: run the fast creds-first
-        spray with no delay (so the top-5000/full-on-hit scan and deferred enum
+        spray with no delay (so the top-30000/full-on-hit scan and deferred enum
         still apply and a pivot never gets the big all-ports scan), and let the
         pivot's link calibration size the concurrency. A direct LAN keeps the
         lockout-aware default (a real/home AD may lock). Honours an explicit
