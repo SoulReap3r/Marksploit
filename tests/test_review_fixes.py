@@ -244,46 +244,54 @@ class TestNmapCache:
 # ────────────────────────────────────────────────────────────────────────
 
 class TestNmapRateScaling:
-    """Fix #6 (follow-up to #2): --min-rate is only applied at top<=1000
-    because the default 5000pps dropped packets on top-10000 service scans."""
+    """Fix #6 + the two-stage top-N rewrite: the bounded path (a lossy tunnel,
+    or an explicit --quick/--nmap-top on a direct link) no longer version-probes
+    N ports blind. It runs a cheap --open sweep of the top-N ports, then -sV on
+    ONLY the ports that sweep found. So --min-rate rides the bare find-open
+    sweep - safe on a direct link at any depth, like the -p- path - and never
+    the -sV stage, and the old 'drop --min-rate above top-1000' scaling is gone
+    (it was a workaround for a wide blind -sV sweep that no longer happens)."""
 
-    def _build_cmd(self, nmap_top: int) -> list[str]:
+    def _stages(self, nmap_top, monkeypatch, dev="eth0"):
+        monkeypatch.setattr(nxc_plus, "_route_to", lambda ip: (dev, ""))
         runner = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
         runner.nmap_portlist = ""
         runner.nmap_full = False
         runner.nmap_top = nmap_top
         runner.nmap_rate = 5000
         runner.nmap_timeout = 300
+        runner.force_tunnel = False
         runner._nmap_depth_explicit = True   # user chose --nmap-top: keep the top-N branch
-        captured = []
-        runner._run_proc = lambda cmd, timeout: (captured.append(cmd) or ("", "", False))
+        caps = []
+        # stage 1 must report an open port so stage 2 (the -sV pass) actually runs
+        grep = ("Host: 10.0.0.1 ()\tPorts: 445/open/tcp//microsoft-ds///, "
+                "135/open/tcp//msrpc///\tIgnored State: closed (998)\n")
+        runner._run_proc = lambda cmd, timeout: (caps.append(cmd) or (grep, "", False))
         runner._nmap_scan("10.0.0.1")
-        assert captured, "no nmap command was built"
-        return captured[0]
+        assert len(caps) == 2, caps          # find-open, then -sV on only those
+        return caps
 
-    def test_top_1000_keeps_min_rate(self):
-        cmd = self._build_cmd(1000)
-        assert "--min-rate" in cmd, cmd
-        assert cmd[cmd.index("--min-rate") + 1] == "5000"
+    def test_find_open_keeps_min_rate_at_any_depth(self, monkeypatch):
+        for n in (500, 1000, 5000, 30000):
+            cmd = self._stages(n, monkeypatch)[0]
+            assert "--min-rate" in cmd, (n, cmd)
+            assert cmd[cmd.index("--min-rate") + 1] == "5000"
+            assert "--top-ports" in cmd and cmd[cmd.index("--top-ports") + 1] == str(n)
+            assert "-sV" not in cmd            # bare find-open sweep, no version probing
 
-    def test_top_10000_drops_min_rate(self):
-        cmd = self._build_cmd(10000)
-        assert "--min-rate" not in cmd, cmd
-
-    def test_top_5000_drops_min_rate(self):
-        cmd = self._build_cmd(5000)
-        assert "--min-rate" not in cmd
-
-    def test_top_500_keeps_min_rate(self):
-        cmd = self._build_cmd(500)
-        assert "--min-rate" in cmd
-
-    def test_either_case_keeps_sv_and_top_ports(self):
-        for n in (1000, 10000):
-            cmd = self._build_cmd(n)
+    def test_sv_stage_has_no_min_rate_and_no_topN(self, monkeypatch):
+        for n in (1000, 30000):
+            cmd = self._stages(n, monkeypatch)[1]
             assert "-sV" in cmd
-            assert "--top-ports" in cmd
-            assert cmd[cmd.index("--top-ports") + 1] == str(n)
+            assert "--min-rate" not in cmd     # short known-open list needs no floor
+            assert "--top-ports" not in cmd    # -p exactly the ports stage 1 found
+            assert "-p" in cmd and "135,445" in cmd
+
+    def test_tunnel_drops_min_rate_on_both_stages(self, monkeypatch):
+        s1, s2 = self._stages(30000, monkeypatch, dev="ligolo")
+        assert "--min-rate" not in s1 and "--min-rate" not in s2
+        assert "-T3" in s1 and s1[s1.index("--max-retries") + 1] == "2"
+        assert "-T4" not in s1 and "-T4" not in s2
 
 
 class TestSprayMerge:
@@ -442,10 +450,13 @@ class TestTunnelAwareScan:
         assert "--max-retries" not in cmd
 
     def test_cmd_still_well_formed(self, monkeypatch):
-        # Target IP present, nmap first, -oG - last — no flag got misplaced.
+        # The find-open stage: target IP present, nmap first, -oG - last — no
+        # flag got misplaced. -sV is the second stage, run on only the ports
+        # this sweep finds; the empty-output run here never reaches it.
         cmd = self._captured_cmds(monkeypatch, "ligolo")
         assert cmd[0] == "nmap" and cmd[-2:] == ["-oG", "-"]
-        assert "10.0.0.1" in cmd and "-sV" in cmd and "--top-ports" in cmd
+        assert "10.0.0.1" in cmd and "--open" in cmd and "--top-ports" in cmd
+        assert "-sV" not in cmd
 
 
 class TestNxcProbeRetry:

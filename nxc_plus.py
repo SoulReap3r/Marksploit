@@ -1780,7 +1780,8 @@ class NxcPlus:
 
     def _nmap_scan(self, ip: str, full: bool | None = None) -> list[tuple[int, str, str]]:
         """Service scan. Default: all 65535 TCP ports in two stages (find the
-        open ones fast, then -sV only those). --quick: nmap's top ports only.
+        open ones fast, then -sV only those). --quick / --nmap-top: the top-N
+        ports, also in two stages (never -sV across N ports blind).
 
         full overrides the configured depth for one call: True forces the full
         all-ports scan (spray upgrades a hit host to this), None uses the run's
@@ -1825,16 +1826,25 @@ class NxcPlus:
             so2, _, t2 = self._run_proc(c2, self.nmap_timeout)
             svc = self._parse_nmap_grep(so2 if not t2 else so1)
         else:
-            # --min-rate paired with -sV --top-ports N drops packets when N is
-            # wide: the probe layer has to send-and-wait per port, and a forced
-            # floor at 5000pps on a lossy tunnel yields tcpwrapped rows and
-            # missing ports. Safe at top-1000 (observed reliable); unsafe at
-            # top-10000. Over the threshold, let the timing template pace it.
-            c = with_rate(["nmap", "-Pn", "--open", "-sV", "--top-ports", str(self.nmap_top),
-                           *timing, ip, "-oG", "-"], self.nmap_top <= 1000)
-            so, _, t = self._run_proc(c, self.nmap_timeout)
-            if t: return []
-            svc = self._parse_nmap_grep(so)
+            # Bounded top-N depth - a lossy pivot tunnel, or an explicit
+            # --quick / --nmap-top on a direct link. Two-stage like the full
+            # path: a cheap --open sweep of the top-N ports finds what is
+            # listening, then -sV probes ONLY those. Never version-probe N
+            # ports blind - over a tunnel a wide -sV --top-ports sweep has to
+            # send-and-wait per port and bleeds packets (tcpwrapped rows,
+            # missing ports), which is exactly what a deep top-30000 would hit.
+            # The bare find-open sweep safely takes --min-rate on a direct link
+            # at any depth (same as the -p- path); the -sV stage runs on a
+            # short known-open list, so it never needs a floor.
+            c1 = with_rate(["nmap", "-Pn", "--open", "--top-ports", str(self.nmap_top),
+                            *timing, ip, "-oG", "-"], True)
+            so1, _, t1 = self._run_proc(c1, self.nmap_timeout)
+            if t1: return []
+            ports = sorted(self._parse_nmap_grep(so1).keys())
+            if not ports: return []
+            c2 = ["nmap", "-Pn", "-sV", "-p", ",".join(map(str, ports)), *timing, ip, "-oG", "-"]
+            so2, _, t2 = self._run_proc(c2, self.nmap_timeout)
+            svc = self._parse_nmap_grep(so2 if not t2 else so1)
         return [(p, svc[p][0], svc[p][1]) for p in sorted(svc)]
 
     # ── scan one (protocol, scope) ─────────────────────────────────────
