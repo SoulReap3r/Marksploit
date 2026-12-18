@@ -1420,3 +1420,188 @@ class TestWindowsOldCheck:
         src = inspect.getsource(nxc_plus.NxcPlus._cred_enum)
         i_admin = src.index("if s.is_admin:")
         assert src.index('"windows.old"') > i_admin
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Lockout logic review (2026-12-18): host-count accounting, conservative
+# mode, unknown-threshold parsing, and reuse fan-out under a real lockout.
+# ────────────────────────────────────────────────────────────────────────
+
+def _cadence_runner(protocols, alive, user_delay=0):
+    """Minimal NxcPlus for _size_spray_cadence / _dom_host_count: only the
+    fields they read. Everything they set is left for the method to populate."""
+    r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+    r.protocols = protocols
+    r._alive = alive
+    r._user_spray_delay = user_delay
+    r.spray = False
+    r.spray_delay = 0
+    r._spray_single_proto = False
+    r._primary_proto = "smb"
+    r._lockout_active = False
+    return r
+
+
+class TestParseLockoutUnknownThreshold:
+    P = staticmethod(nxc_plus.NxcPlus._parse_lockout)
+
+    def test_numeric_threshold_and_minutes_window(self):
+        thr, win = self.P("Account Lockout Threshold: 5\n"
+                          "Reset Account Lockout Counter After: 30 minutes")
+        assert (thr, win) == (5, 30)
+
+    def test_none_is_disabled_zero(self):
+        thr, _ = self.P("Account Lockout Threshold: None")
+        assert thr == 0
+
+    def test_disabled_word_is_zero(self):
+        thr, _ = self.P("Account Lockout Threshold: Disabled")
+        assert thr == 0
+
+    def test_unparseable_token_is_unknown_not_zero(self):
+        # The fix: a token that matched the line but has no digits and is not a
+        # known 'off' word (e.g. 'N/A' on an odd DC/nxc build) must be None
+        # (unknown -> caller stays conservative), never 0 (= 'no lockout').
+        thr, _ = self.P("Account Lockout Threshold: N/A")
+        assert thr is None
+
+    def test_missing_line_is_none(self):
+        thr, win = self.P("some unrelated nxc output\nno policy here")
+        assert thr is None and win is None
+
+    def test_hms_window_form(self):
+        _, win = self.P("Account Lockout Threshold: 3\n"
+                        "Reset Account Lockout Counter After: 0:45:00")
+        assert win == 45
+
+    def test_hours_window_form(self):
+        _, win = self.P("Account Lockout Threshold: 3\n"
+                        "Account Lockout Observation Window: 2 hours")
+        assert win == 120
+
+
+class TestSprayCadenceHostFactor:
+    def test_single_host_matches_old_per_proto_sizing(self):
+        r = _cadence_runner(["smb"], {"10.0.0.1": ["smb"]})
+        note = r._size_spray_cadence(5, 30, rounds=10)      # allowed=4, per_round=1
+        assert r._dom_host_count() == 1
+        assert r._spray_single_proto is False
+        assert r._lockout_active is True
+        assert r.spray_delay == 450                          # ceil(30*60 / (4//1))
+        assert "domain hosts/round" not in note
+
+    def test_multi_host_domain_spray_counts_every_host(self):
+        # 5 live SMB hosts, threshold 5 (allowed 4). Before the fix this sized
+        # per_round=1 (protocols only) and reported "safe" with a 450s delay,
+        # while one round actually fires 5 domain attempts/account -> lockout.
+        # Now per_round=5 > 4 -> single-proto AND an explicit unsafe warning.
+        alive = {f"10.0.0.{i}": ["smb"] for i in range(1, 6)}
+        r = _cadence_runner(["smb"], alive)
+        note = r._size_spray_cadence(5, 30, rounds=10)
+        assert r._dom_host_count() == 5
+        assert r._spray_single_proto is True
+        assert "5 domain hosts/round" in note
+        assert "WARNING" in note and "can't be paced" in note
+
+    def test_multi_host_safe_when_threshold_is_high(self):
+        # 3 hosts, threshold 10 (allowed 9): 3 <= 9, so it scales without
+        # over-pacing and without a warning, but still accounts for the hosts.
+        alive = {f"10.0.0.{i}": ["smb"] for i in range(1, 4)}
+        r = _cadence_runner(["smb"], alive)
+        note = r._size_spray_cadence(10, 30, rounds=2)       # allowed=9, per_round=3
+        assert r._spray_single_proto is False
+        assert "3 domain hosts/round" in note
+        assert "WARNING" not in note
+        assert r.spray_delay == 0                            # 2 rounds <= 9//3
+
+    def test_non_windows_hosts_do_not_count(self):
+        # Only SMB/WinRM/WMI/RDP/MSSQL/LDAP hosts carry a domain logon; a host
+        # reachable only on ssh/ftp must not inflate the domain lockout cost.
+        alive = {"10.0.0.1": ["smb"], "10.0.0.2": ["ssh"], "10.0.0.3": ["ftp"]}
+        r = _cadence_runner(["smb", "ssh", "ftp"], alive)
+        assert r._dom_host_count() == 1
+        r._size_spray_cadence(5, 30, rounds=10)
+        assert r._spray_single_proto is False                # 1 host * 1 proto <= 4
+
+    def test_no_alive_map_falls_back_to_single_host(self):
+        r = _cadence_runner(["smb"], None)
+        assert r._dom_host_count() == 1
+
+
+class TestConservativePreflight:
+    def test_assumed_threshold_constant(self):
+        assert nxc_plus.CONSERVATIVE_ASSUMED_THRESHOLD == 3
+
+    def test_unreadable_policy_paces_for_real_not_flat_one_second(self):
+        # Fix #2: when the policy can't be read, assume a tight lockout and size
+        # the cadence through the shared sizer (single-proto + a window delay),
+        # not a flat 1s that does nothing against a minutes-long window.
+        r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        r.no_ad = r.recon_only = r.spray = False
+        r._auto_no_ad = False
+        r.quiet = True
+        r.protocols = ["smb", "winrm", "wmi"]
+        r.domain = None
+        r.log_file = "/tmp/_nxcplus_test.log"
+        r.creds = [nxc_plus.Cred("alice", "Pw1", nxc_plus.AuthType.PASSWORD),
+                   nxc_plus.Cred("alice", "Pw2", nxc_plus.AuthType.PASSWORD),
+                   nxc_plus.Cred("bob", "Pw1", nxc_plus.AuthType.PASSWORD)]
+        r._stop = threading.Event()
+        r._alive = {"10.0.0.1": ["smb", "winrm", "wmi"]}
+        r._user_spray_delay = 0
+        r.spray_delay = 0
+        r._policy_known = False
+        r._lockout_active = False
+        r._spray_single_proto = False
+        r._primary_proto = "smb"
+        r._live_hosts = lambda: r._alive
+        r._run_proc = mock.MagicMock(return_value=("no policy in this output", "", False))
+
+        r._lockout_preflight()
+
+        assert r.spray is True
+        assert r._policy_known is False        # stays open for the mid-spray re-check
+        assert r._lockout_active is True
+        # 3 AD protos on 1 host, assumed threshold 3 (allowed 2): 3*1 > 2 ->
+        # single-proto, and a real window-sized delay, not 1s.
+        assert r._spray_single_proto is True
+        assert r.spray_delay > nxc_plus.CONSERVATIVE_SPRAY_DELAY
+
+
+class TestReuseLockoutGuard:
+    def _runner(self, lockout_active):
+        import threading as _t
+        r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        r.kerberos = False
+        r._stop = _t.Event()
+        r._lockout_active = lockout_active
+        r._reuse_pivots = []
+        r._phase = ""
+        r._progress_lock = _t.Lock()
+        r._redraw = lambda: None
+        r._start_heartbeat = lambda: None
+        r._stop_heartbeat = lambda: None
+        r._reuse_cred_set = lambda results: [("pw", "alice", "Pw1", "10.0.0.1")]
+        r._run_proc = mock.MagicMock(return_value=("", "", False))
+        return r
+
+    def _results(self):
+        tr = nxc_plus.TargetResult(target="10.0.0.1")
+        tr.real_ip = "10.0.0.1"
+        tr.domain = "CORP"
+        return [tr]
+
+    def test_local_auth_reuse_skipped_under_active_lockout(self):
+        r = self._runner(lockout_active=True)
+        r._run_reuse(self._results())
+        cmds = [c.args[0] for c in r._run_proc.call_args_list]
+        assert cmds, "expected at least the domain-scope reuse command"
+        assert not any("--local-auth" in cmd for cmd in cmds)
+        assert any("-d" in cmd and "CORP" in cmd for cmd in cmds)
+
+    def test_local_auth_reuse_runs_when_no_lockout(self):
+        r = self._runner(lockout_active=False)
+        r._run_reuse(self._results())
+        cmds = [c.args[0] for c in r._run_proc.call_args_list]
+        assert any("--local-auth" in cmd for cmd in cmds)
+        assert any("-d" in cmd and "CORP" in cmd for cmd in cmds)
