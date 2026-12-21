@@ -240,7 +240,9 @@ LOCKOUT_SAFE_MARGIN      = 1     # stay this many attempts below the lockout thr
 LOCKOUT_DEFAULT_WINDOW   = 30    # minutes to assume when a policy is read but its window isn't
 CONSERVATIVE_SPRAY_DELAY = 1     # floor between rounds when the policy can't be read
 CONSERVATIVE_ASSUMED_THRESHOLD = 3  # lockout threshold to assume when the policy is unreadable
-NMAP_SPRAY_QUICK_TOP     = 30000  # spray's default nmap depth (top-N); hit hosts upgrade to full 65535
+NMAP_SPRAY_QUICK_TOP     = 5000   # spray's default nmap depth (top-N); hit hosts upgrade to full 65535 on a
+                                  # direct link only - over a pivot tunnel even a hit host stays at top-N
+                                  # (a -p- sweep through ligolo is what kills the tunnel; 30000 did too)
 WORDLIST                 = "/usr/share/wordlists/rockyou.txt"
 HOME                     = os.path.expanduser("~")   # for RDP /drive share, not hardcoded
 # Default Windows shares — seeing these tells you nothing. ANYTHING else that is
@@ -1794,6 +1796,11 @@ class NxcPlus:
         use_portlist = self.nmap_portlist if full is None else ""
         use_full     = self.nmap_full if full is None else full
         tunneled = self._link_tunneled(ip)
+        # A hit host's upgrade to all 65535 ports is for a direct link: 65k SYNs
+        # through a pivot tunnel drop the tunnel itself. Over a tunnel the hit
+        # host keeps the bounded top-N sweep unless --deep asked for everything.
+        if full and tunneled and not self.deep:
+            use_full = False
         # Direct link: a full -p- SYN sweep is cheap, so upgrade the bounded top-N
         # default to the two-stage all-ports scan there — no non-standard port
         # slips through. A lossy tunnel keeps top-N (a hit host still forces full
@@ -1832,7 +1839,7 @@ class NxcPlus:
             # listening, then -sV probes ONLY those. Never version-probe N
             # ports blind - over a tunnel a wide -sV --top-ports sweep has to
             # send-and-wait per port and bleeds packets (tcpwrapped rows,
-            # missing ports), which is exactly what a deep top-30000 would hit.
+            # missing ports), which is exactly what a deep top-30000 did hit.
             # The bare find-open sweep safely takes --min-rate on a direct link
             # at any depth (same as the -p- path); the -sV stage runs on a
             # short known-open list, so it never needs a floor.
@@ -2262,7 +2269,7 @@ class NxcPlus:
     def _tune_for_oscp_link(self) -> None:
         """OSCP links — the exam VPN (tun0) AND the ligolo pivots to the internal
         AD — have no account lockout. So don't throttle: run the fast creds-first
-        spray with no delay (so the top-30000/full-on-hit scan and deferred enum
+        spray with no delay (so the top-5000/full-on-hit scan and deferred enum
         still apply and a pivot never gets the big all-ports scan), and let the
         pivot's link calibration size the concurrency. A direct LAN keeps the
         lockout-aware default (a real/home AD may lock). Honours an explicit
@@ -2891,7 +2898,9 @@ class NxcPlus:
                 if self._stop.is_set(): break
                 hit = bool(r.successes or r.guests or r.anon_smb)
                 upgrade = self._spray_full_on_hit and hit
-                scope = "all 65535 ports (hit host)" if upgrade else base_scope
+                tun = self._link_tunneled(r.real_ip or r.target)
+                scope = (f"top {self.nmap_top} ports (hit host, tunnel: no -p-)" if upgrade and tun and not self.deep
+                         else "all 65535 ports (hit host)" if upgrade else base_scope)
                 with self._progress_lock:
                     self._phase = f"nmap {r.real_ip or r.target} · {scope} · this is the slow part"
                     self._redraw()

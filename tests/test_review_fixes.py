@@ -1238,7 +1238,7 @@ class TestSprayNmapDepth:
         r = self._runner()
         r._apply_spray_nmap_default()
         assert r.nmap_full is False
-        assert r.nmap_top == nxc_plus.NMAP_SPRAY_QUICK_TOP == 30000
+        assert r.nmap_top == nxc_plus.NMAP_SPRAY_QUICK_TOP == 5000
         assert r._spray_full_on_hit is True
 
     def test_deep_keeps_full_everywhere(self):
@@ -1670,3 +1670,36 @@ class TestServiceHint:
         tmpl = nxc_plus.service_hint("microsoft-ds")
         filled = tmpl.replace("{ip}", "10.0.0.1").replace("{port}", "4445")
         assert "4445" in filled and "{port}" not in filled
+
+
+class TestTunnelHitHostStaysBounded:
+    """A hit host's upgrade to all 65535 ports is for a direct link only: a
+    -p- sweep through a pivot tunnel drops the tunnel. Over a tunnel the hit
+    host keeps the top-N sweep unless --deep asked for everything."""
+
+    def _scan(self, monkeypatch, dev, deep):
+        monkeypatch.setattr(nxc_plus, "_route_to", lambda ip: (dev, ""))
+        runner = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        runner.nmap_portlist = ""
+        runner.nmap_full = False
+        runner.nmap_top = nxc_plus.NMAP_SPRAY_QUICK_TOP
+        runner.nmap_rate = 5000
+        runner.nmap_timeout = 300
+        runner.force_tunnel = False
+        runner.deep = deep
+        runner._nmap_depth_explicit = False
+        caps = []
+        grep = "Host: 10.0.0.1 ()\tPorts: 445/open/tcp//microsoft-ds///\tIgnored State: closed (998)\n"
+        runner._run_proc = lambda cmd, timeout: (caps.append(cmd) or (grep, "", False))
+        runner._nmap_scan("10.0.0.1", full=True)
+        return caps[0]
+
+    def test_hit_host_over_tunnel_keeps_top_n(self, monkeypatch):
+        c = self._scan(monkeypatch, "ligolo", deep=False)
+        assert "-p-" not in c and "--top-ports" in c and c[c.index("--top-ports") + 1] == "5000"
+
+    def test_hit_host_on_a_direct_link_goes_full(self, monkeypatch):
+        assert "-p-" in self._scan(monkeypatch, "eth0", deep=False)
+
+    def test_deep_forces_full_even_over_a_tunnel(self, monkeypatch):
+        assert "-p-" in self._scan(monkeypatch, "ligolo", deep=True)
