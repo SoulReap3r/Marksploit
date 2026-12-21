@@ -4,32 +4,51 @@ Read linPEAS / winPEAS output like a human. Triage first, then clean text, JSON 
 offline HTML report. Single file, Python stdlib only - works on exam Kali with no pip.
 
 ```bash
-peasread wp.txt              # triage on screen + wp.clean.txt / wp.json / wp.html
-peasread wp.txt -o ~/loot    # write the reports somewhere else
-peasread wp.txt --top 60     # also print 60 [RED] lines on screen
+peasread wp.txt                      # what to do next on screen + wp.html / wp.clean.txt / wp.json
+peasread wp.txt && xdg-open wp.html  # same, then the report with click-to-copy commands
+peasread wp.txt --top 30             # also preview 30 raw [RED] lines (mostly noise)
+peasread wp.txt --lhost 10.10.14.7 --lport 9001   # Kali address for the commands (default: tun0, 443)
+peasread wp.txt -o ~/loot            # write the reports somewhere else
 ```
 
 ## What you get on screen
 
-1. **CHECK THESE FIRST** - the usual ways up, read out of the right sections, each with
-   the next command. Linux: sudo rules, your groups (docker, lxd, disk, adm, shadow, sudo),
-   SUID binaries on GTFOBins or outside system paths, file capabilities, writable files
-   outside your home, non-default cron jobs, readable SSH keys, passwords in history and
-   configs, NFS no_root_squash, localhost-only services, files someone put in /opt or /home,
-   and other users who sit in a root-equivalent group. Windows: token privileges,
-   AlwaysInstallElevated, AutoLogon, unquoted and modifiable services, writable service
-   files, DLL hijack folders, PowerShell history, stored credentials.
-   These rules read the text, so they work on captures with no colours.
-2. **Kernel / CVE checks** - one line, listed last. Version matches are the last resort.
-3. **Other lines PEAS marked 95%** that no rule used.
-4. **[RED] lines counted per section.** PEAS colours any line with a red word in it, so
-   the raw list is hundreds of lines. Read them with `grep -F '[RED]' wp.clean.txt`.
+Built to be read under exam pressure: the answer first, the noise last.
+
+1. **Who and when** - host, domain, user, OS build, and how old the capture is. A capture
+   older than 12 hours is flagged, so you do not work a box from yesterday's file.
+2. **Verdict** - one line: `1 QUICK WIN | 3 TO CHECK | 3 CVE MATCHES (LAST RESORT)`.
+3. **START HERE** - quick wins (about 5 minutes each), then **THEN CHECK THESE** (10-20 minutes,
+   they need one check before they are a way up). Every lead has:
+   - `seen`  the line PEAS printed (long file lists collapse to their folders)
+   - `kali$` / `box>` the commands to paste, with your tun0 address and port already in them.
+     Windows commands paste into cmd and PowerShell alike (`sc.exe`, no `&` chains)
+   - `works` how you know it worked, `else` what to try when it did not
+4. **KEEP IN MIND** - context that is not a way up by itself: AutoLogon user whose password is
+   in the LSA secrets, domain-joined, other users to spray, no AV, and the checks PEAS could
+   not run with the command to run by hand.
+5. **LAST RESORT** - kernel / CVE version matches, one line.
+6. **Time box** - a lead that has not moved in 20 minutes is dead: take the next one.
+7. **IF YOU ARE STUCK** - the short manual checklist PEAS does not do for you. On screen when
+   there is no quick win, always in the reports.
+
+Leads come from rules that read the text, so they work on captures with no colours.
+Linux: sudo rules, your groups (docker, lxd, disk, adm, shadow, sudo), SUID binaries on
+GTFOBins or outside system paths, file capabilities, writable files outside your home,
+non-default cron jobs, readable SSH keys, passwords in history and configs, NFS
+no_root_squash, localhost-only services, files left in /opt or /home. Windows: token
+privileges, AlwaysInstallElevated, AutoLogon, service binaries you can overwrite, unquoted
+and modifiable services, writable programs, DLL hijack folders, PowerShell history, stored
+credentials.
+
+The HTML report has the same brief as cards: a copy button on every command, a tick box per
+lead (remembered per capture) to mark it done or dead, `/` to filter the raw output.
 
 Tags in the reports: `[95%]` = PEAS red-on-yellow, `[RED]` = "take a look".
 
 Limits: the Linux rules were checked against one real linPEAS capture and synthetic ones.
-The Windows rules use marker strings taken from the winPEAS binary and are tested on
-synthetic output only. A lead is a place to look, not proof.
+The Windows parser was also checked against a real UTF-16 winPEAS capture. A lead is a
+place to look, not proof.
 
 ## Why not the official parsers
 

@@ -65,6 +65,19 @@ def test_ps1_headers_are_parsed_not_dropped(tmp_path):
     assert sysinfo['lines'][0]['clean_text'] == 'OS Name: Windows Server 2019'
 
 
+def test_utf16_winpeas_cp437_box_glyphs_are_repaired(tmp_path):
+    capture = ('Í' * 36 + '¹ System Information (T1082) Ì' + 'Í' * 12 + '\n'
+               'É' + 'Í' * 10 + '¹ Basic System Information (T1082)\n'
+               'È Check this setting\n'
+               'OS Name: Windows 10\n')
+    text, _ = P.read_text(_write(tmp_path, 'win.txt', capture.encode('utf-16')))
+    tree, stats = P.parse(text)
+    assert stats['box'] == 2
+    section = tree.root['System Information']['sections']['Basic System Information']
+    assert section['infos'] == ['Check this setting']
+    assert section['lines'][0]['clean_text'] == 'OS Name: Windows 10'
+
+
 def test_triage_and_legend_excluded():
     tree, stats = P.parse(BOX)
     crit, red = P.triage(tree, stats)
@@ -103,6 +116,8 @@ def test_html_escapes_and_blocks_js_links(tmp_path):
     assert '<script>alert(1)</script>' not in page
     assert 'href="javascript:' not in page
     assert 'googleapis' not in page and 'bootstrapcdn' not in page   # offline
+    assert '<details class="top">' in page
+    assert '<details id="s1"><summary>' in page
 
 
 def test_attack_ids_stripped_from_titles_but_cve_kept():
@@ -118,6 +133,19 @@ def test_cli_writes_three_reports(tmp_path):
         assert (tmp_path / ('wp' + ext)).exists()
     data = json.loads((tmp_path / 'wp.json').read_text())
     assert 'System Information' in data
+
+
+def test_cli_red_preview_groups_paths_and_caps_long_lines(tmp_path, capsys):
+    red = f'{E}[1;31m' + ('long red line ' * 20) + f'{E}[0m'
+    capture = _write(tmp_path, 'r.txt', (
+        '════════════════════════════╣ System Information ╠════════════════════════════\n'
+        + red + '\n' + red + '\n').encode())
+    assert P.main([capture, '--top', '2']) == 0
+    output = capsys.readouterr().out
+    preview = output.split(' RED PREVIEW', 1)[1].split('  Full detail:', 1)[0]
+    assert 'first 1 of 1' in preview  # duplicate flags are deduplicated
+    assert preview.count('System Information') == 1
+    assert '...' in preview
 
 
 # ---------------------------------------------------------------- leads (v2)
@@ -171,7 +199,7 @@ WIN = (
     "    DefaultPassword               :  Winter1!\n"
     "╔══════════╣ Interesting Services -non Microsoft-\n"
     "    Foo(Foo)[C:\\Program Files\\Foo Bar\\foo.exe] - Auto - Running - No quotes and Space detected\n"
-    "    File Permissions: Users [AllAccess]\n"
+    "    File Permissions \"C:\\Program Files\\Foo Bar\\foo.exe\": Users [AllAccess]\n"
     "╔══════════╣ PowerShell Settings\n"
     "    PS history file: C:\\Users\\svc\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\PSReadLine\\ConsoleHost_history.txt\n"
 )
@@ -208,8 +236,35 @@ def test_windows_leads():
     assert ordered[0]['what'] == 'Token privilege SeImpersonatePrivilege'
     assert not any('SeShutdown' in w for w in by)
     for what in ('AlwaysInstallElevated is on', 'AutoLogon credentials', 'Unquoted service path',
-                 'Writable service / autorun / task file', 'PowerShell history file'):
+                 'Writable executable or script candidate', 'PowerShell history file'):
         assert what in by, what
+
+
+def test_windows_token_context_only_reports_enabled_privilege():
+    text = ('É' + 'Í' * 10 + '¹ Token privileges\n'
+            'È Token-manipulation context: SeDebugPrivilege=not present, '
+            'SeImpersonatePrivilege=SE_PRIVILEGE_ENABLED_BY_DEFAULT, SE_PRIVILEGE_ENABLED, '
+            'SeAssignPrimaryTokenPrivilege=not present\n'
+            'SeImpersonatePrivilege: SE_PRIVILEGE_ENABLED_BY_DEFAULT, SE_PRIVILEGE_ENABLED\n')
+    by, _, _ = _leads(text)
+    assert 'Token privilege SeImpersonatePrivilege' in by
+    assert 'Token privilege SeDebugPrivilege' not in by
+    assert 'Token privilege SeAssignPrimaryTokenPrivilege' not in by
+
+
+def test_autologon_username_alone_is_not_a_credential():
+    by, _, _ = _leads('DefaultDomainName : example.local\nDefaultUserName : alice\n')
+    assert 'AutoLogon credentials' not in by
+
+
+def test_unquoted_service_without_space_in_executable_path_is_not_a_lead():
+    by, _, _ = _leads('Foo[ C:\\wamp64\\bin\\foo.exe [arguments redacted]] - No quotes and Space detected\n')
+    assert 'Unquoted service path' not in by
+
+
+def test_generic_writable_file_permission_is_not_service_evidence():
+    by, _, _ = _leads('File Permissions: Authenticated Users [Allow: WriteData/CreateFiles]\n')
+    assert 'Writable executable or script candidate' not in by
 
 
 def test_peas_reporting_on_itself_is_not_a_lead():
@@ -219,3 +274,94 @@ def test_peas_reporting_on_itself_is_not_a_lead():
             "/home/bob/.bash_history:mysql -u root -p S3cret!\n")
     by, _, _ = _leads(text)
     assert by['Password-like line in a history file']['evidence'] == ['/home/bob/.bash_history:mysql -u root -p S3cret!']
+
+
+# ---------------------------------------------------------------- guidance (v2.2)
+SVC = (
+    "════════════════════════════╣ System Information ╠════════════════════════════\n"
+    "╔══════════╣ Basic System Information\n"
+    "    Hostname: MS01\n    Domain Name: lab.local\n    OS Name: Windows 10 Pro\n    PartOfDomain: True\n"
+    "════════════════════════════╣ Users Information ╠════════════════════════════\n"
+    "╔══════════╣ Users\n    Current user: bob\n"
+    "╔══════════╣ Current Token privileges\n"
+    "    SeImpersonatePrivilege: SE_PRIVILEGE_ENABLED_BY_DEFAULT, SE_PRIVILEGE_ENABLED\n"
+    "╔══════════╣ Home folders found\n    C:\\Users\\Public\n    C:\\Users\\bob : bob [Allow: AllAccess]\n    C:\\Users\\amy\n"
+    "╔══════════╣ Looking for AutoLogon credentials\n    DefaultUserName               :  amy\n"
+    "════════════════════════════╣ Services Information ╠════════════════════════════\n"
+    "╔══════════╣ Interesting Services -non Microsoft-\n"
+    '    web(Acme - web)["c:\\app\\bin\\httpd.exe" [arguments redacted]] - Autoload\n'
+    "    File Permissions: Authenticated Users [Allow: WriteData/CreateFiles]\n"
+    "   =================================================================\n"
+    "    other(other)[C:\\Windows\\other.exe] - Autoload\n"
+    "╔══════════╣ Checking Credential manager\n    [!] Unable to enumerate credentials automatically\n"
+)
+
+
+def _brief(text, lhost='10.0.0.5'):
+    tree, _ = P.parse(text)
+    leads, cve, notes = P.find_leads(tree)
+    ctx = P.find_context(tree)
+    ctx['lhost'], ctx['lport'] = lhost, 443
+    return P.build_brief({'leads': leads, 'cve': cve, 'notes': notes, 'ctx': ctx, 'tool': 'winPEAS'}), ctx
+
+
+def test_writable_service_binary_is_a_lead_with_its_own_commands():
+    brief, _ = _brief(SVC)
+    card = next(g for g in brief['items'] if g['lead']['what'] == 'Service binary you can overwrite')
+    assert len(card['lead']['evidence']) == 1 and 'other' not in card['lead']['evidence'][0]
+    commands = [text for where, text in card['run'] if where == 'box']
+    assert 'sc.exe stop web' in commands                       # plain "sc" is Set-Content in PowerShell
+    assert any('c:\\app\\bin\\httpd.exe.bak' in c for c in commands)
+    assert not any(' & ' in c for c in commands)               # must paste into cmd and PowerShell alike
+
+
+def test_quick_wins_come_first_and_commands_carry_the_kali_address():
+    brief, _ = _brief(SVC)
+    first = brief['items'][0]
+    assert first['tier'] == P.QUICK and first['n'] == 1 and 'SeImpersonate' in first['title']
+    assert any('10.0.0.5 443' in text for _, text in first['run'])
+    assert [g['tier'] for g in brief['items']] == sorted((g['tier'] for g in brief['items']), key=lambda t: t != P.QUICK)
+    assert P.verdict(brief).startswith('1 quick win | 1 to check')
+    no_ip, _ = _brief(SVC, lhost='')
+    assert any('<KALI_IP>' in text for _, text in no_ip['items'][0]['run'])
+
+
+def test_context_gives_pointers_not_leads():
+    brief, ctx = _brief(SVC)
+    assert (ctx['host'], ctx['domain'], ctx['user'], ctx['homes']) == ('MS01', 'lab.local', 'bob', ['amy'])
+    text = ' '.join(t + ' ' + c for t, c in brief['pointers'])
+    assert 'AutoLogon is set for amy' in text and 'lsadump::secrets' in text
+    assert 'cmdkey /list' in text                               # PEAS failed that check: do it by hand
+    assert brief['who'][1] == 'MS01.lab.local'
+
+
+def test_long_file_lists_collapse_to_folders():
+    lead = {'what': 'Writable executable or script candidate',
+            'evidence': ['File Permissions "C:\\a\\%d.exe": Users [Allow: WriteData]' % i for i in range(9)]
+            + ['File Permissions "C:\\b\\x.exe": Users [Allow: WriteData]']}
+    rows, more, unit = P.group_evidence(lead, 3)
+    assert rows[0].startswith('C:\\a\\  (9: 0.exe') and rows[1].startswith('C:\\b\\  (1: x.exe') and (more, unit) == (0, 'folders')
+
+
+def test_cli_screen_and_reports_lead_with_what_to_do(tmp_path, capsys):
+    capture = _write(tmp_path, 'wp.txt', SVC.encode())
+    assert P.main([capture, '--lhost', '10.0.0.5', '--lport', '9001']) == 0
+    screen = capsys.readouterr().out
+    assert screen.index('START HERE') < screen.index('THEN CHECK THESE') < screen.index('KEEP IN MIND')
+    assert 'rlwrap nc -lvnp 9001' in screen and '[QUICK WIN ~5 min]' in screen
+    assert 'Workbook hint' not in screen
+    page = (tmp_path / 'wp.html').read_text(encoding='utf-8')
+    assert 'class="cp"' in page and 'If you are stuck' in page and 'GodPotato' in page
+    report = (tmp_path / 'wp.clean.txt').read_text(encoding='utf-8')
+    assert 'WHAT TO DO NEXT' in report and 'IF YOU ARE STUCK' in report
+
+
+def test_linux_brief_uses_linux_checklist():
+    tree, _ = P.parse(LIN)
+    leads, cve, notes = P.find_leads(tree)
+    ctx = P.find_context(tree)
+    brief = P.build_brief({'leads': leads, 'cve': cve, 'notes': notes, 'ctx': ctx, 'tool': 'linPEAS'})
+    assert brief['family'] == 'linux' and ctx['user'] == 'bob'
+    assert brief['items'][0]['lead']['what'] == 'sudo rule'
+    assert any('pspy64' in cmd for cmd, _ in brief['stuck'])
+    assert brief['rest'] == ['CVE-2021-3493 (Ubuntu OverlayFS)']
