@@ -1090,6 +1090,8 @@ def render_rows(rows, on=False, width=0):
         elif kind == 'warn':
             out.append(_c('33', '  ! ' + text, on))
         elif kind == 'point':
+            if out and out[-1].strip() and 'KEEP IN MIND' not in out[-1]:
+                out.append('')                         # a gap between pointers, so each reads on its own
             out.extend(('  - ' if i == 0 else '    ') + part for i, part in enumerate(wrap(text, 4)))
         elif kind == 'stuck':
             out.append('      %s' % _c('96', text, on))
