@@ -1736,9 +1736,9 @@ class TestDeadTargetsNamed:
         monkeypatch.setattr(nxc_plus, "print_info", lambda m, msg, indent=0: lines.append(f"{m} {msg}"))
         alive = r._live_hosts()
         assert set(alive) == {"192.168.160.147"}
-        dead = [l for l in lines if l.startswith("[!] unreachable")]
-        assert len(dead) == 2
-        assert all("10.10.160.14" in l and "default gateway" in l and "pivot" in l for l in dead)
+        dead = [l for l in lines if l.startswith("[!]")]
+        assert dead[0] == "[!] unreachable: 10.10.160.146, 10.10.160.148"
+        assert dead[1].split("]", 1)[1].strip() == "no route (pivot not up)"
 
     def test_reasons_follow_the_route(self, monkeypatch):
         r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
@@ -1760,7 +1760,7 @@ class TestDeadTargetsNamed:
         lines = []
         monkeypatch.setattr(nxc_plus, "print_info", lambda m, msg, indent=0: lines.append(f"{m} {msg}"))
         r._live_hosts()
-        assert not [l for l in lines if l.startswith("[!] unreachable")]
+        assert not [l for l in lines if l.startswith("[!]")]
 
 
 # ────────────────────────────────────────────────────────────────────────

@@ -1747,20 +1747,29 @@ class NxcPlus:
             # (the DC and MS02 behind a pivot that is not up look exactly like
             # this: the default gateway "routes" to them and nothing answers)
             if dead and len(targets) <= 16:
-                for t in dead[:8]:
-                    print_info("[!]", f"unreachable: {t} — {self._dead_reason(t)}")
-                if len(dead) > 8:
-                    print_info("[!]", f"unreachable: {len(dead) - 8} more")
+                print_info("[!]", "unreachable: " + ", ".join(dead[:8])
+                           + (f" (+{len(dead) - 8} more)" if len(dead) > 8 else ""))
+                # one short reason when they all share it (the usual case: the
+                # internal hosts behind a pivot that is not up); verbose has the rest
+                reasons = {self._dead_reason(t, short=True) for t in dead[:8]}
+                if len(reasons) == 1 and (why := reasons.pop()):
+                    print_info("[!]", f"  {why}")
+                elif getattr(self, "verbose", False):
+                    for t in dead[:8]:
+                        print_info("[!]", f"  {t}: {self._dead_reason(t)}")
         self._alive = alive
         return alive
 
-    def _dead_reason(self, host: str) -> str:
-        """One line on why a target gave no open nxc port, from the route the
-        kernel would take to it."""
+    def _dead_reason(self, host: str, short: bool = False) -> str:
+        """Why a target gave no open nxc port, from the route the kernel would
+        take to it. short=True gives the few words the summary line uses
+        ("" when there is nothing worth saying beyond 'unreachable')."""
         dev, via = _route_to(host)
         if not dev:
-            return "no route to it from this box"
+            return "no route" if short else "no route to it from this box"
         if _iface_down(dev):
+            if short:
+                return f"pivot '{dev}' is down" if _is_pivot_dev(dev) else f"'{dev}' is down"
             return (f"the {'pivot tunnel' if _is_pivot_dev(dev) else 'interface'} '{dev}' "
                     f"that routes to it is DOWN - bring the pivot back up")
         try:
@@ -1768,12 +1777,16 @@ class NxcPlus:
         except ValueError:
             private = False
         if via and not _is_pivot_dev(dev) and private and not _route_specific(host):
+            if short:
+                return "no route (pivot not up)"
             return (f"only the default gateway ({via} on {dev}) points at it: an internal "
                     f"subnet with no tunnel - bring the pivot (ligolo) up, or add the route, then re-run")
         if _is_pivot_dev(dev):
+            if short:
+                return f"no answer over pivot '{dev}'"
             return (f"routed over the pivot '{dev}' but no nxc port answered - host down, "
                     f"filtered, or the tunnel is not relaying (check the ligolo session)")
-        return f"no nxc port answered via '{dev}' - host down or filtered"
+        return "" if short else f"no nxc port answered via '{dev}' - host down or filtered"
 
     @staticmethod
     def _ping(host: str) -> bool:
