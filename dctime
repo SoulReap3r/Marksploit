@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""dctime - run a Kerberos tool on the DC's clock without touching Kali's.
+
+    dctime <DC_IP>                      print the DC's skew and the prefix
+    dctime <DC_IP> <command> [args...]  run the command under faketime at that skew
+
+One SMB2 NEGOTIATE reads the DC's SystemTime; past 300 s the command is
+wrapped in `faketime -f '+<skew>s'`, else it runs as given. Exit status is
+the command's. The system clock is never changed: a clock jump drops the
+VPN and the ligolo pivot."""
+import os, shutil, subprocess, sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import nxc_plus  # noqa: E402
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print(__doc__); return 2
+    dc, cmd = sys.argv[1], sys.argv[2:]
+    skew = nxc_plus.clock_skew(dc)
+    if skew is None:
+        print(f"dctime: {dc} gave no SMB2 time (down, filtered, or SMB1 only)", file=sys.stderr)
+        return 1 if not cmd else subprocess.call(cmd)
+    prefix = nxc_plus.faketime_prefix(skew)
+    if not cmd:
+        print(f"DC clock {skew:+d}s from this box" + (f"  ->  {prefix.strip()}" if prefix else "  (within Kerberos tolerance)"))
+        return 0
+    if prefix:
+        if not shutil.which("faketime"):
+            print("dctime: faketime is not installed (apt install faketime)", file=sys.stderr); return 1
+        cmd = ["faketime", "-f", f"{skew:+d}s"] + cmd
+        print(f"dctime: DC clock {skew:+d}s, running under faketime", file=sys.stderr)
+    return subprocess.call(cmd)
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -577,6 +577,61 @@ def _route_to(ip: str) -> tuple[str, str]:
     return (dev.group(1) if dev else ""), (via.group(1) if via else "")
 
 
+# ─── Clock skew: the DC's time from one SMB2 negotiate ───────────────────
+# A lab DC keeps the time its snapshot was built with (no NTP, and it is the
+# domain's time authority), so Kerberos from Kali fails with KRB_AP_ERR_SKEW
+# past five minutes. The SMB2 NEGOTIATE response carries the server's
+# SystemTime: one unauthenticated packet gives the exact offset, and the
+# fix is `faketime -f '+<skew>s'` in front of the Kerberos tool - never a
+# system clock change, which drops every TLS session (VPN, ligolo) on Kali.
+KERB_SKEW_TOLERANCE = 300
+_FILETIME_EPOCH = 11644473600
+
+
+def smb2_server_time(host: str, port: int = 445, timeout: float = 5.0) -> float | None:
+    """The server's clock (unix epoch seconds) from an SMB2 NEGOTIATE, or
+    None when the host does not speak SMB2 (Samba 3, SMB1-only) or is down."""
+    import struct, uuid
+    hdr = (b"\xfeSMB" + struct.pack("<HHIHHIIQIIQ", 64, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0) + b"\x00" * 16)
+    body = struct.pack("<HHHHI", 36, 2, 1, 0, 0) + uuid.uuid4().bytes + struct.pack("<Q", 0) + struct.pack("<HH", 0x0202, 0x0210)
+    pkt = hdr + body
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as s:
+            s.sendall(struct.pack(">I", len(pkt)) + pkt)
+            s.settimeout(timeout)
+            data = b""
+            while len(data) < 4 + 64 + 48:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+    except (OSError, socket.timeout):
+        return None
+    if len(data) < 4 + 64 + 48 or data[4:8] != b"\xfeSMB":
+        return None
+    resp = data[4 + 64:]
+    try:
+        system_time = struct.unpack_from("<Q", resp, 40)[0]      # 8 + Guid(16) + Capabilities + 3 sizes
+    except struct.error:
+        return None
+    if not system_time:
+        return None
+    return system_time / 1e7 - _FILETIME_EPOCH
+
+
+def clock_skew(host: str) -> int | None:
+    """Seconds the host's clock is AHEAD of this box (negative: behind)."""
+    t = smb2_server_time(host)
+    return None if t is None else int(round(t - time.time()))
+
+
+def faketime_prefix(skew: int | None) -> str:
+    """'faketime -f '+25199s' ' when the skew breaks Kerberos, else ''."""
+    if skew is None or abs(skew) <= KERB_SKEW_TOLERANCE:
+        return ""
+    return f"faketime -f '{skew:+d}s' "
+
+
 def _route_specific(ip: str) -> bool:
     """True when a route other than the default one covers ip - a connected
     subnet, a VPN route, a pivot route. False when only the default gateway
@@ -1402,6 +1457,7 @@ class NxcPlus:
         self._nmap_depth_explicit = nmap_depth_explicit  # user set --quick/--nmap-top/--ports
         self._spray_full_on_hit   = False            # (kept for callers) spray no longer upgrades hits to -p-
         self._spray_nmap_hits_only = False           # spray default: nmap only the hosts a cred landed on
+        self._skew_cache: dict[str, int | None] = {}  # host -> clock skew in seconds (SMB2 negotiate)
 
         # Set by the lockout pre-flight when the policy forces a 1-attempt-per-
         # account-per-round spray (threshold so low that hitting every open AD
@@ -3509,13 +3565,20 @@ class NxcPlus:
             dc = dc_host or host
             print_info("[+]", f"domain user {cred.user} is valid — roast every service account, "
                               "map the graph, read what they can read.")
-            print("     " + hl_comment("# kerberoast (prefix faketime -f '+<skew>s' on KRB_AP_ERR_SKEW)"))
+            skew = self._dc_skew(dc)
+            ft = faketime_prefix(skew)
+            if ft:
+                print("     " + hl_comment(f"# DC clock is {skew:+d}s from this box: Kerberos needs the faketime prefix "
+                                           f"(or `dctime {dc} <cmd>`); never move the system clock, it drops the VPN and the pivot"))
+            else:
+                print("     " + hl_comment("# kerberoast" + (f" (DC clock within {abs(skew)}s, no faketime needed)" if skew is not None
+                                                             else " (prefix faketime -f '+<skew>s' on KRB_AP_ERR_SKEW)")))
             dom = f"{self.domain}/" if self.domain else ""
             _f, val = self._cred_flag(cred)
             roast_cred = (f"'{dom}{cred.user}' -k" if cred.is_kerberos
                           else f"'{dom}{cred.user}:{val}'" if not cred.is_hash
                           else f"'{dom}{cred.user}' -hashes :{val}")
-            print("     " + f"impacket-GetUserSPNs {roast_cred} -dc-ip {dc} -request")
+            print("     " + f"{ft}impacket-GetUserSPNs {roast_cred} -dc-ip {dc} -request")
             print("     " + hl_comment("# BloodHound: mark every valid user owned, run shortest-path-from-owned"))
             print("     " + f"nxc ldap {dc} {self._nxc_creds_str(cred, False)} --bloodhound -c all --dns-server {dc}")
             print("     " + hl_comment("# and read SYSVOL / shares as them (GPP, scripts, configs)"))
@@ -3529,6 +3592,11 @@ class NxcPlus:
             print_info("[!]", "nothing valid on the internal hosts — back to MS01 "
                               "enumeration or the standalones for more credentials.")
         print()
+
+    def _dc_skew(self, dc: str) -> int | None:
+        if dc not in self._skew_cache:
+            self._skew_cache[dc] = clock_skew(dc)
+        return self._skew_cache[dc]
 
     def _print_scopes(self, grid, meta, dc_host: str) -> None:
         """One LDAP query per domain cred that logged in anywhere: what is it

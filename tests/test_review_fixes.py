@@ -1885,3 +1885,59 @@ class TestMatrixSilentHosts:
         assert any("link is down, not the credentials" in l for l in lines)
         assert any("10.10.160.146: no route (pivot not up)" in l for l in lines)
         assert not any("nothing valid on the internal hosts" in l for l in lines)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Clock skew from an SMB2 negotiate, and the faketime prefix
+# ────────────────────────────────────────────────────────────────────────
+
+class TestClockSkew:
+    @staticmethod
+    def _negotiate_response(system_time_epoch: float) -> bytes:
+        import struct
+        ft = int((system_time_epoch + nxc_plus._FILETIME_EPOCH) * 1e7)
+        hdr = b"\xfeSMB" + b"\x00" * 60
+        body = (struct.pack("<HHHH", 65, 1, 0x0210, 0) + b"\x11" * 16 + struct.pack("<IIII", 0, 0x100000, 0x100000, 0x100000)
+                + struct.pack("<QQ", ft, ft - 10**9) + struct.pack("<HHI", 128, 0, 0))
+        pkt = hdr + body
+        return struct.pack(">I", len(pkt)) + pkt
+
+    def test_server_time_parsed_from_negotiate(self, monkeypatch):
+        import time as _t
+        server_now = _t.time() + 25199
+        payload = self._negotiate_response(server_now)
+        class FakeSock:
+            def __init__(self): self.sent = b""; self.given = False
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def sendall(self, b): self.sent += b
+            def settimeout(self, t): pass
+            def recv(self, n):
+                if self.given: return b""
+                self.given = True; return payload
+        socks = []
+        def connect(addr, timeout=None):
+            socks.append(FakeSock()); return socks[-1]
+        monkeypatch.setattr(nxc_plus.socket, "create_connection", connect)
+        t = nxc_plus.smb2_server_time("10.0.0.1")
+        sock = socks[0]
+        assert sock.sent[4:8] == b"\xfeSMB" and sock.sent[4 + 64:4 + 66] == b"\x24\x00"   # a NEGOTIATE, StructureSize 36
+        assert abs(t - server_now) < 1
+        skew = nxc_plus.clock_skew("10.0.0.1")
+        assert 25197 <= skew <= 25201
+
+    def test_prefix_only_past_tolerance(self):
+        assert nxc_plus.faketime_prefix(None) == ""
+        assert nxc_plus.faketime_prefix(120) == ""
+        assert nxc_plus.faketime_prefix(25199) == "faketime -f '+25199s' "
+        assert nxc_plus.faketime_prefix(-3600) == "faketime -f '-3600s' "
+
+    def test_smb1_only_host_gives_none(self, monkeypatch):
+        class FakeSock:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def sendall(self, b): pass
+            def settimeout(self, t): pass
+            def recv(self, n): return b"\x00\x00\x00\x23\xffSMB" + b"\x00" * 31
+        monkeypatch.setattr(nxc_plus.socket, "create_connection", lambda addr, timeout=None: FakeSock())
+        assert nxc_plus.smb2_server_time("10.0.0.2") is None
