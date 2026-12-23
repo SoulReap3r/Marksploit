@@ -3356,6 +3356,10 @@ class NxcPlus:
                     rows.append(f"{lbl}  " + "".join(cells))
             if rows:
                 for r in rows: print(r)
+            elif self._matrix_host_silent(grid, meta, host):
+                why = self._dead_reason(host, short=True)
+                print_info("[!]", "no protocol answered on this host at all (nxc never saw its banner): "
+                                  "unreachable" + (f" - {why}" if why else " - link down? check the tunnel / VPN"))
             else:
                 print_info("[*]", "no credential in the ledger works on this host")
             if hidden and not self.verbose:
@@ -3416,7 +3420,25 @@ class NxcPlus:
                 print("     " + line)
             print()
 
+    @staticmethod
+    def _matrix_host_silent(grid, meta, host) -> bool:
+        """Every probe at this host came back with nothing - no banner, no
+        verdict - so the host (or the link to it) is down, which is not the
+        same as 'no credential works'."""
+        cells = list(grid.get(host, {}).values())
+        return bool(cells) and all(c.status == "na" for c in cells) and not meta[host]["hostname"]
+
     def _matrix_decision(self, grid, meta, protos):
+        silent = [h for h in self.targets if self._matrix_host_silent(grid, meta, h)]
+        if silent and len(silent) == len(self.targets):
+            _section("NEXT STEPS", "every lead off the matrix, strongest first")
+            print_info("[!]", "no host answered at all - the link is down, not the credentials. "
+                              "Check the VPN and the pivot (ip route, the ligolo session), then re-run.")
+            for h in silent[:8]:
+                why = self._dead_reason(h, short=True)
+                print_info("[!]", f"  {h}: {why or 'no answer'}")
+            print()
+            return
         dc_host = next((h for h in self.targets if meta[h]["is_dc"]), "")
         dc_admin = host_admin = mssql_admin = shell_any = valid_dom = valid_loc = None
         for host in self.targets:

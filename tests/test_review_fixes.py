@@ -1848,3 +1848,40 @@ class TestCredScope:
         monkeypatch.setattr(nxc_plus, "_section", lambda *a, **k: None)
         r._print_scopes(grid, {"192.168.160.147": {"hostname": "", "is_dc": False}}, "")
         assert any("no DC in the target list" in l for l in lines)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Matrix: a host that never answers is "unreachable", not "no cred works"
+# ────────────────────────────────────────────────────────────────────────
+
+class TestMatrixSilentHosts:
+    def _grid(self, status, hostname):
+        Cell = type("Cell", (), {})
+        def cell(st):
+            c = Cell(); c.status = st; return c
+        grid = {"10.10.160.146": {(0, False, "smb"): cell(status), (0, False, "winrm"): cell(status),
+                                  (0, True, "smb"): cell(status)}}
+        meta = {"10.10.160.146": {"hostname": hostname, "is_dc": False}}
+        return grid, meta
+
+    def test_all_na_and_no_banner_is_silent(self):
+        grid, meta = self._grid("na", "")
+        assert nxc_plus.NxcPlus._matrix_host_silent(grid, meta, "10.10.160.146")
+        grid, meta = self._grid("fail", "DC01")        # banner seen, wrong secret: not silent
+        assert not nxc_plus.NxcPlus._matrix_host_silent(grid, meta, "10.10.160.146")
+        grid, meta = self._grid("na", "DC01")          # banner seen, nothing parsed: not silent
+        assert not nxc_plus.NxcPlus._matrix_host_silent(grid, meta, "10.10.160.146")
+
+    def test_decision_says_link_down_when_every_host_is_silent(self, monkeypatch):
+        r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        r.targets = ["10.10.160.146"]
+        r.creds = [nxc_plus.Cred("e", "p", nxc_plus.AuthType.PASSWORD)]
+        grid, meta = self._grid("na", "")
+        lines = []
+        monkeypatch.setattr(nxc_plus, "print_info", lambda m, msg, indent=0: lines.append(f"{m} {msg}"))
+        monkeypatch.setattr(nxc_plus, "_section", lambda *a, **k: None)
+        monkeypatch.setattr(nxc_plus.NxcPlus, "_dead_reason", lambda self, h, short=False: "no route (pivot not up)")
+        r._matrix_decision(grid, meta, ["smb", "winrm"])
+        assert any("link is down, not the credentials" in l for l in lines)
+        assert any("10.10.160.146: no route (pivot not up)" in l for l in lines)
+        assert not any("nothing valid on the internal hosts" in l for l in lines)
