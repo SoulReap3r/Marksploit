@@ -1703,3 +1703,61 @@ class TestTunnelHitHostStaysBounded:
 
     def test_deep_forces_full_even_over_a_tunnel(self, monkeypatch):
         assert "-p-" in self._scan(monkeypatch, "ligolo", deep=True)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Dead targets are named with a reason, not folded into "alive: 1/3"
+# ────────────────────────────────────────────────────────────────────────
+
+class TestDeadTargetsNamed:
+    def _runner(self, monkeypatch, result_map):
+        r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        r._alive = None
+        r.no_port_probe = False
+        r.quiet = False
+        r.workers = 15
+        r.force_tunnel = False
+        r._stop = threading.Event()
+        r.targets = list(result_map.keys())
+        r.protocols = ["smb", "winrm"]
+        monkeypatch.setattr(nxc_plus, "probe_protocols", lambda t, protos, *a, **k: list(result_map[t]))
+        monkeypatch.setattr(nxc_plus.NxcPlus, "_tunneled", staticmethod(lambda ip: False))
+        return r
+
+    def test_internal_hosts_behind_a_missing_pivot_are_explained(self, monkeypatch):
+        r = self._runner(monkeypatch, {"192.168.160.147": ["smb", "winrm"],
+                                       "10.10.160.146": [], "10.10.160.148": []})
+        routes = {"192.168.160.147": ("tun0", "192.168.45.254"),
+                  "10.10.160.146": ("eth0", "10.10.30.1"), "10.10.160.148": ("eth0", "10.10.30.1")}
+        monkeypatch.setattr(nxc_plus, "_route_to", lambda ip: routes[ip])
+        monkeypatch.setattr(nxc_plus, "_route_specific", lambda ip: ip.startswith("192.168."))
+        monkeypatch.setattr(nxc_plus, "_iface_down", lambda dev: False)
+        lines = []
+        monkeypatch.setattr(nxc_plus, "print_info", lambda m, msg, indent=0: lines.append(f"{m} {msg}"))
+        alive = r._live_hosts()
+        assert set(alive) == {"192.168.160.147"}
+        dead = [l for l in lines if l.startswith("[!] unreachable")]
+        assert len(dead) == 2
+        assert all("10.10.160.14" in l and "default gateway" in l and "pivot" in l for l in dead)
+
+    def test_reasons_follow_the_route(self, monkeypatch):
+        r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        monkeypatch.setattr(nxc_plus, "_route_specific", lambda ip: True)
+        monkeypatch.setattr(nxc_plus, "_iface_down", lambda dev: dev == "ligolo")
+        monkeypatch.setattr(nxc_plus, "_route_to", lambda ip: ("", ""))
+        assert "no route" in r._dead_reason("10.9.9.9")
+        monkeypatch.setattr(nxc_plus, "_route_to", lambda ip: ("ligolo", ""))
+        assert "DOWN" in r._dead_reason("10.9.9.9")
+        monkeypatch.setattr(nxc_plus, "_iface_down", lambda dev: False)
+        assert "over the pivot" in r._dead_reason("10.9.9.9")
+        monkeypatch.setattr(nxc_plus, "_route_to", lambda ip: ("tun0", "192.168.45.254"))
+        assert "host down or filtered" in r._dead_reason("192.168.160.9")
+
+    def test_big_sweeps_stay_quiet(self, monkeypatch):
+        many = {f"10.0.0.{i}": [] for i in range(1, 40)}
+        many["10.0.0.1"] = ["smb"]
+        r = self._runner(monkeypatch, many)
+        lines = []
+        monkeypatch.setattr(nxc_plus, "print_info", lambda m, msg, indent=0: lines.append(f"{m} {msg}"))
+        r._live_hosts()
+        assert not [l for l in lines if l.startswith("[!] unreachable")]

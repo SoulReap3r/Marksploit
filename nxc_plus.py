@@ -522,6 +522,19 @@ def _route_to(ip: str) -> tuple[str, str]:
     return (dev.group(1) if dev else ""), (via.group(1) if via else "")
 
 
+def _route_specific(ip: str) -> bool:
+    """True when a route other than the default one covers ip - a connected
+    subnet, a VPN route, a pivot route. False when only the default gateway
+    would carry it: for a private internal address that means 'no path from
+    here', which is what a missing ligolo tunnel looks like."""
+    try:
+        out = subprocess.run(["ip", "route", "show", "to", "match", ip],
+                             capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return any(ln.strip() and not ln.startswith("default") for ln in out.splitlines())
+
+
 _SYS_NET = "/sys/class/net"
 
 
@@ -1674,8 +1687,38 @@ class NxcPlus:
                     pass
         if not self.quiet:
             print_info("[*]", f"alive: {len(alive)}/{len(targets)} target(s)")
+            dead = [t for t in targets if t not in alive]
+            # name every dead host and why, so a 1/3 is never read as a scan
+            # (the DC and MS02 behind a pivot that is not up look exactly like
+            # this: the default gateway "routes" to them and nothing answers)
+            if dead and len(targets) <= 16:
+                for t in dead[:8]:
+                    print_info("[!]", f"unreachable: {t} — {self._dead_reason(t)}")
+                if len(dead) > 8:
+                    print_info("[!]", f"unreachable: {len(dead) - 8} more")
         self._alive = alive
         return alive
+
+    def _dead_reason(self, host: str) -> str:
+        """One line on why a target gave no open nxc port, from the route the
+        kernel would take to it."""
+        dev, via = _route_to(host)
+        if not dev:
+            return "no route to it from this box"
+        if _iface_down(dev):
+            return (f"the {'pivot tunnel' if _is_pivot_dev(dev) else 'interface'} '{dev}' "
+                    f"that routes to it is DOWN - bring the pivot back up")
+        try:
+            private = ipaddress.ip_address(host).is_private
+        except ValueError:
+            private = False
+        if via and not _is_pivot_dev(dev) and private and not _route_specific(host):
+            return (f"only the default gateway ({via} on {dev}) points at it: an internal "
+                    f"subnet with no tunnel - bring the pivot (ligolo) up, or add the route, then re-run")
+        if _is_pivot_dev(dev):
+            return (f"routed over the pivot '{dev}' but no nxc port answered - host down, "
+                    f"filtered, or the tunnel is not relaying (check the ligolo session)")
+        return f"no nxc port answered via '{dev}' - host down or filtered"
 
     @staticmethod
     def _ping(host: str) -> bool:
