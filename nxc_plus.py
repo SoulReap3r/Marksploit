@@ -1723,7 +1723,7 @@ class NxcPlus:
         targets = list(self.targets)
         pk = self._probe_kw()
         to, rt = pk.get("timeout", PORT_PROBE_TIMEOUT), pk.get("retries", 1)
-        if not self.quiet:
+        if getattr(self, "verbose", False):
             how = " (tunnel: retrying probes)" if rt > 1 else ""
             print_info("[*]", f"discovering live hosts among {len(targets)} target(s){how} ...")
         conc = min(len(targets), max(self.workers, 40)) or 1
@@ -2454,7 +2454,7 @@ class NxcPlus:
             self.spray_delay = 0
             self._policy_known = True      # no lockout here: skip the pre-flight read + re-check
             self._lockout_active = False   # OSCP link: no lockout, so no paced mode
-            if not self.quiet:
+            if getattr(self, "verbose", False):
                 where = "exam VPN (tun0)" if dev == "tun0" else f"pivot tunnel ({dev})"
                 print_info("[*]", f"{where} — no lockout (OSCP); fast spray, no delay, "
                                   f"link-calibrated  (--no-ad / --spray-delay to change)")
@@ -3763,16 +3763,19 @@ class NxcPlus:
 
     # ── banner ─────────────────────────────────────────────────────────
     def _print_banner(self) -> None:
+        """The run's settings, shown with -v only: the user reads results, not
+        worker counts. The log file is still created here, every time."""
         cl = f"{len(self.passwords)}p / {len(self.hashes)}h"
         print()
-        print_info("[*]", f"{CYAN}{BOLD}nxc3{RESET}  |  "
-                          f"{len(self.targets)} targets  "
-                          f"{len(self.users)} users  {cl}  {self.workers} workers")
-        if not self.spray:
-            print_info("[*]", f"target workers: {self.target_workers}")
-        if self.spray:
-            delay_str = f"{self.spray_delay}s delay" if self.spray_delay else "no delay"
-            print_info("[*]", f"mode: SPRAY  ({delay_str} between rounds)")
+        if self.verbose:
+            print_info("[*]", f"{CYAN}{BOLD}nxc3{RESET}  |  "
+                              f"{len(self.targets)} targets  "
+                              f"{len(self.users)} users  {cl}  {self.workers} workers")
+            if not self.spray:
+                print_info("[*]", f"target workers: {self.target_workers}")
+            if self.spray:
+                delay_str = f"{self.spray_delay}s delay" if self.spray_delay else "no delay"
+                print_info("[*]", f"mode: SPRAY  ({delay_str} between rounds)")
         # nxc creates --log with open(path, "x") behind an exists-check. With
         # fifteen nxc starting together, two can pass the check and the second
         # dies with FileExistsError. Create the file first; they all append.
@@ -3782,12 +3785,13 @@ class NxcPlus:
                     fh.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]> nxc_plus run\n\n")
         except OSError:
             pass
-        print_info("[*]", f"nxc log: {self.log_file}")
-        if self.creds_file:   print_info("[*]", f"creds output:  {self.creds_file}")
-        if self.save_file:    print_info("[*]", f"saving output: {self.save_file}")
-        if self.script_file:  print_info("[*]", f"script output: {self.script_file}")
-        if self.kerberos:     print_info("[*]", "auth: kerberos cache")
-        print()
+        if self.verbose:
+            print_info("[*]", f"nxc log: {self.log_file}")
+            if self.creds_file:   print_info("[*]", f"creds output:  {self.creds_file}")
+            if self.save_file:    print_info("[*]", f"saving output: {self.save_file}")
+            if self.script_file:  print_info("[*]", f"script output: {self.script_file}")
+            if self.kerberos:     print_info("[*]", "auth: kerberos cache")
+            print()
 
     # ── summary ────────────────────────────────────────────────────────
     def _print_summary(self, results: list[TargetResult]) -> None:
