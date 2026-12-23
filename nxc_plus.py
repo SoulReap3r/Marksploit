@@ -999,7 +999,10 @@ def _step(label: str, cmd: str | None = None) -> None:
     orange '# label' line, the command plain beneath it, copy-ready, and a
     blank line after so steps read apart. A label with no command is a
     note."""
-    print(f"\n     {ORANGE}# {label}{RESET}")
+    import textwrap
+    width = max(60, _SEP_W - 7)
+    for i, ln in enumerate(textwrap.wrap(label, width) or [label]):
+        print(("\n     " if i == 0 else "     ") + f"{ORANGE}{'# ' if i == 0 else '  '}{ln}{RESET}")
     if cmd:
         for ln in cmd.split("\n"):
             print(f"       {ln}")
@@ -3408,15 +3411,15 @@ class NxcPlus:
         landed something, a read column saying what the row means, one line
         for everything that landed nothing. Silent hosts (no banner, no
         verdict) read as unreachable, not as a failed login."""
-        colw = 7
+        colw = 8
         one_cred = len(self.creds) == 1
         creds_disp = [f"{c.user}:{self._secret_disp(c)}" for c in self.creds]
         credw = 0 if one_cred else min(34, max(10, max(len(x) for x in creds_disp)))
         namew = max([len(meta[h]["hostname"] or "") for h in self.targets] + [4])
         ipw = max(len(h) for h in self.targets)
-        head = ("  " + "host".ljust(namew) + "  " + "".ljust(ipw) + "  " + "role".ljust(7)
-                + ("  " + "cred".ljust(credw) if not one_cred else "")
-                + "  " + "".join(p.upper().ljust(colw) for p in protos) + "  read")
+        head = ("  " + "host".ljust(namew) + "   " + "".ljust(ipw) + "   " + "role".ljust(7)
+                + ("   " + "cred".ljust(credw) if not one_cred else "")
+                + "   " + "".join(p.upper().ljust(colw) for p in protos) + "  read")
         print(f"{DIM}{head}{RESET}")
         hidden = 0
         unreachable: list[str] = []
@@ -3427,9 +3430,9 @@ class NxcPlus:
             if self._matrix_host_silent(grid, meta, host):
                 unreachable.append(host)
                 why = self._dead_reason(host, short=True) or "no answer"
-                print(f"  {'?'.ljust(namew)}  {host.ljust(ipw)}  {''.ljust(7)}"
-                      + ("  " + "".ljust(credw) if not one_cred else "")
-                      + f"  {YELLOW}unreachable{RESET}  {DIM}{why}{RESET}")
+                print(f"  {'?'.ljust(namew)}   {host.ljust(ipw)}   {''.ljust(7)}"
+                      + ("   " + "".ljust(credw) if not one_cred else "")
+                      + f"   {YELLOW}unreachable{RESET}  {DIM}{why}{RESET}")
                 continue
             shown_host = False
             for ci, cred in enumerate(self.creds):
@@ -3442,18 +3445,18 @@ class NxcPlus:
                         hidden += 1
                         continue
                     cells = "".join("–".ljust(colw) if c is None else self._fmt_cell(c, colw) for _p, c in present)
-                    cred_col = "" if one_cred else "  " + (creds_disp[ci][:credw] + (" (local)" if la else "")).ljust(credw)
+                    cred_col = "" if one_cred else "   " + (creds_disp[ci][:credw] + (" (local)" if la else "")).ljust(credw)
                     if one_cred and la:
                         cred_col = ""
                     lab = (name if not shown_host else "".ljust(namew))
                     iplab = (host.ljust(ipw) if not shown_host else "".ljust(ipw))
                     rolelab = role if not shown_host else "".ljust(7)
                     read = self._row_read(present, la)
-                    print(f"  {lab}  {iplab}  {rolelab}{cred_col}  {cells}  {DIM}{read}{RESET}")
+                    print(f"  {lab}   {iplab}   {rolelab}{cred_col}   {cells}  {DIM}{read}{RESET}")
                     shown_host = True
             if not shown_host:
-                print(f"  {name}  {host.ljust(ipw)}  {role}" + ("  " + "".ljust(credw) if not one_cred else "")
-                      + f"  {DIM}{'no login landed'}{RESET}")
+                print(f"  {name}   {host.ljust(ipw)}   {role}" + ("   " + "".ljust(credw) if not one_cred else "")
+                      + f"   {DIM}{'no login landed'}{RESET}")
         if hidden and not self.verbose:
             print(f"  {DIM}{hidden} cred x host x scope combination(s) landed nothing (-v lists them){RESET}")
         print()
