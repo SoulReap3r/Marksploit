@@ -196,7 +196,7 @@ class TestHitsOnly:
         out = capsys.readouterr().out
         assert "a:p" in out          # the hit row shows
         assert "b:p" not in out      # the all-miss row is hidden
-        assert "hidden" in out       # and it's accounted for
+        assert "landed nothing" in out       # and it's accounted for
 
     def test_verbose_shows_full_grid(self, capsys):
         r = _make(users=["a", "b"], passwords=["p"], verbose=True); r.targets = ["h"]
@@ -212,7 +212,7 @@ class TestHitsOnly:
         meta = {"h": {"hostname": "H", "is_dc": False}}
         r._print_matrix_table(grid, meta, ["smb", "winrm"])
         out = capsys.readouterr().out
-        assert "no credential" in out.lower()
+        assert "no login landed" in out.lower()
 
 
 # ── impacket / nxc command strings ──────────────────────────────────────
