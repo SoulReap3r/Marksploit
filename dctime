@@ -20,7 +20,7 @@ def main() -> int:
     skew = nxc_plus.clock_skew(dc)
     if skew is None:
         print(f"dctime: {dc} gave no SMB2 time (down, filtered, or SMB1 only)", file=sys.stderr)
-        return 1 if not cmd else subprocess.call(cmd)
+        return 1
     prefix = nxc_plus.faketime_prefix(skew)
     if not cmd:
         print(f"DC clock {skew:+d}s from this box" + (f"  ->  {prefix.strip()}" if prefix else "  (within Kerberos tolerance)"))
