@@ -3285,6 +3285,12 @@ class NxcPlus:
                 h = extract_hostname(msg)
                 if h: hostname = h
                 if looks_like_dc(msg): is_dc = True
+                # the banner names the domain: keep it so the Kerberos lines in
+                # NEXT STEPS carry it even when the run was started without -d
+                # (impacket refuses 'user:pass' with no domain)
+                d = extract_domain(msg)
+                if d and not getattr(self, "_seen_domain", ""):
+                    self._seen_domain = d
             elif marker == "[+]":
                 _d, _u, _s, is_admin, is_guest = parse_success_message(msg)
                 if is_guest:
@@ -3544,6 +3550,8 @@ class NxcPlus:
         return bool(cells) and all(c.status == "na" for c in cells) and not meta[host]["hostname"]
 
     def _matrix_decision(self, grid, meta, protos):
+        if not self.domain and getattr(self, "_seen_domain", ""):
+            self.domain = self._seen_domain      # from the hosts' banners: the leads need it spelled out
         silent = [h for h in self.targets if self._matrix_host_silent(grid, meta, h)]
         if silent and len(silent) == len(self.targets):
             _title("NEXT STEPS", "strongest lead first")

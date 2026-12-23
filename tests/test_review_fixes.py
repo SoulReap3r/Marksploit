@@ -1941,3 +1941,28 @@ class TestClockSkew:
             def recv(self, n): return b"\x00\x00\x00\x23\xffSMB" + b"\x00" * 31
         monkeypatch.setattr(nxc_plus.socket, "create_connection", lambda addr, timeout=None: FakeSock())
         assert nxc_plus.smb2_server_time("10.0.0.2") is None
+
+
+class TestMatrixDomainFromBanner:
+    """Invented fixture values (TEST-NET address, made-up account)."""
+    def test_leads_carry_the_banner_domain_when_run_without_d(self, monkeypatch):
+        r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        r.targets = ["192.0.2.10"]; r.domain = ""; r.log_file = "/dev/null"; r._skew_cache = {}
+        r.creds = [nxc_plus.Cred("svc_example", "ExamplePass1", nxc_plus.AuthType.PASSWORD)]
+        monkeypatch.setattr(nxc_plus.NxcPlus, "_link_tunneled", lambda self, ip: False)
+        banner = ("SMB  192.0.2.10  445  DC01  [*] Windows Server 2019 Build 17763 x64 (name:DC01) (domain:lab.example) (signing:True)\n"
+                  "SMB  192.0.2.10  445  DC01  [+] lab.example\\svc_example:ExamplePass1\n")
+        monkeypatch.setattr(nxc_plus.NxcPlus, "_run_nxc_probe", lambda self, cmd, t: (banner, "", False))
+        cell, hn, isdc = r._matrix_probe("192.0.2.10", r.creds[0], "smb", False)
+        assert cell.status == "valid" and r._seen_domain == "lab.example"
+        Cell = type("Cell", (), {}); c = Cell(); c.status = "valid"
+        grid = {"192.0.2.10": {(0, False, "smb"): c}}
+        meta = {"192.0.2.10": {"hostname": "DC01", "is_dc": True}}
+        out = []
+        monkeypatch.setattr("builtins.print", lambda *a, **k: out.append(" ".join(str(x) for x in a)))
+        monkeypatch.setattr(nxc_plus, "print_info", lambda m, msg, indent=0: out.append(msg))
+        monkeypatch.setattr(nxc_plus.NxcPlus, "_print_scopes", lambda self, g, m, d: None)
+        monkeypatch.setattr(nxc_plus, "clock_skew", lambda h: 0)
+        r._matrix_decision(grid, meta, ["smb"])
+        roast = [l for l in out if "GetUserSPNs" in l]
+        assert roast and "'lab.example/svc_example:ExamplePass1'" in roast[0]
