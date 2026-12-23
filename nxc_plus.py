@@ -351,6 +351,61 @@ _MATRIX_REASONS: list[tuple[str, str]] = [
 ]
 
 
+# Groups whose direct membership changes what a domain cred is worth. The
+# memberOf attribute lists DIRECT groups only: a user who is DA through a
+# nested group shows the outer group here, which is why the line prints the
+# groups themselves and not only the verdict.
+PRIV_GROUPS = {
+    "domain admins": "DOMAIN ADMIN",
+    "enterprise admins": "ENTERPRISE ADMIN",
+    "administrators": "built-in Administrators (DC local admin)",
+    "schema admins": "Schema Admins",
+    "account operators": "Account Operators (can reset most users' passwords)",
+    "backup operators": "Backup Operators (can read NTDS.dit via a backup)",
+    "server operators": "Server Operators (service control on DCs)",
+    "print operators": "Print Operators (driver load on DCs)",
+    "dnsadmins": "DnsAdmins (DLL load on the DNS server)",
+    "group policy creator owners": "GPO creators",
+    "remote management users": "Remote Management Users (WinRM shell, not admin)",
+    "remote desktop users": "Remote Desktop Users (RDP shell, not admin)",
+}
+
+
+def parse_scope(stdout: str) -> tuple[list[str], int | None]:
+    """(direct groups, adminCount) from `nxc ldap --query "(sAMAccountName=u)"
+    "memberOf adminCount"`: every memberOf value is a DN whose first CN is
+    the group; the user's own DN sits on the 'Response for object' line and
+    is skipped."""
+    groups: list[str] = []
+    admin_count = None
+    for raw in (stdout or "").splitlines():
+        if "Response for object" in raw:
+            continue
+        m = re.search(r"\badminCount\s+(\d+)", raw)
+        if m:
+            admin_count = int(m.group(1))
+            continue
+        g = re.search(r"CN=([^,]+),", raw)
+        if g and g.group(1) not in groups:
+            groups.append(g.group(1))
+    return groups, admin_count
+
+
+def scope_verdict(groups: list[str], admin_count: int | None) -> tuple[str, str]:
+    """(marker, text) for one domain cred: the strongest privileged group it
+    is a direct member of, else a plain domain user. adminCount=1 with no
+    such group means a protected group reached through nesting."""
+    hits = [PRIV_GROUPS[g.lower()] for g in groups if g.lower() in PRIV_GROUPS]
+    if any(h.startswith(("DOMAIN ADMIN", "ENTERPRISE ADMIN")) for h in hits):
+        return "[!]", "DOMAIN ADMIN — admin on the DC: secretsdump -just-dc, done"
+    if hits:
+        return "[+]", "privileged domain user — " + "; ".join(hits)
+    if admin_count == 1:
+        return "[+]", ("adminCount=1 with no privileged direct group: a protected group "
+                       "through nesting — read the full chain in BloodHound")
+    return "[*]", "plain domain user — valid everywhere, admin nowhere by itself"
+
+
 def _matrix_reason(msg: str) -> str:
     up = msg.upper()
     for needle, verdict in _MATRIX_REASONS:
@@ -3360,6 +3415,7 @@ class NxcPlus:
                     if la: valid_loc = valid_loc or (host, ci, la, p)
                     else:  valid_dom = valid_dom or (host, ci, la, p)
 
+        self._print_scopes(grid, meta, dc_host)
         _section("NEXT STEPS", "every lead off the matrix, strongest first")
         any_lead = False
 
@@ -3430,6 +3486,45 @@ class NxcPlus:
         if not any_lead:
             print_info("[!]", "nothing valid on the internal hosts — back to MS01 "
                               "enumeration or the standalones for more credentials.")
+        print()
+
+    def _print_scopes(self, grid, meta, dc_host: str) -> None:
+        """One LDAP query per domain cred that logged in anywhere: what is it
+        in the domain - a plain user, a member of a privileged group, or DA?
+        'valid user' and even 'Pwn3d!' on a member box never answer that;
+        the DC's directory does. Direct groups only (memberOf)."""
+        seen: set[int] = set()
+        for host in self.targets:
+            for (ci, la, p), cell in grid[host].items():
+                if not la and p in WINDOWS_PROTOS and cell.status in ("valid", "no-logon", "shell", "admin"):
+                    seen.add(ci)
+        if not seen:
+            return
+        _section("SCOPE", "what each domain cred is in the directory (memberOf / adminCount on the DC)")
+        if not dc_host:
+            print_info("[!]", "no DC in the target list: add the DC's address and re-run to learn "
+                              "each cred's groups (Domain Admins, Remote Management Users ...)")
+            print()
+            return
+        for ci in sorted(seen):
+            cred = self.creds[ci]
+            cmd = self._nxc_cmd("ldap", dc_host, cred, False) + [
+                "--query", f"(sAMAccountName={cred.user})", "memberOf adminCount"]
+            try:
+                stdout, _e, timed = self._run_nxc_probe(cmd, self._link_tunneled(dc_host))
+            except InterruptedError:
+                return
+            if timed or not stdout.strip():
+                print_info("[!]", f"{cred.user}: LDAP on {dc_host} did not answer the query "
+                                  f"(389 filtered, or the cred cannot bind) - groups unknown")
+                continue
+            groups, ac = parse_scope(stdout)
+            marker, text = scope_verdict(groups, ac)
+            shown = ", ".join(groups[:8]) + (" ..." if len(groups) > 8 else "")
+            print_info(marker, f"{cred.user}: {text}")
+            if groups:
+                print("     " + hl_comment(f"# direct groups: {shown}"
+                                           + (f"   adminCount={ac}" if ac is not None else "")))
         print()
 
     def _discover_live(self, targets: list[str]) -> dict[str, list[str]]:

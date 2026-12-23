@@ -1761,3 +1761,70 @@ class TestDeadTargetsNamed:
         monkeypatch.setattr(nxc_plus, "print_info", lambda m, msg, indent=0: lines.append(f"{m} {msg}"))
         r._live_hosts()
         assert not [l for l in lines if l.startswith("[!] unreachable")]
+
+
+# ────────────────────────────────────────────────────────────────────────
+# SCOPE: what a domain cred is in the directory
+# ────────────────────────────────────────────────────────────────────────
+
+LDAP_QUERY_OUT = """LDAP        10.10.160.146   389    DC01             [*] Windows Server 2019 Build 17763 (name:DC01) (domain:oscp.exam)
+LDAP        10.10.160.146   389    DC01             [+] oscp.exam\\Eric.Wallows:EricLikesRunning800
+LDAP        10.10.160.146   389    DC01             [+] Response for object: CN=Eric Wallows,CN=Users,DC=oscp,DC=exam
+LDAP        10.10.160.146   389    DC01             memberOf             CN=Remote Management Users,CN=Builtin,DC=oscp,DC=exam
+LDAP        10.10.160.146   389    DC01                                  CN=Domain Users,CN=Users,DC=oscp,DC=exam
+LDAP        10.10.160.146   389    DC01             adminCount           0
+"""
+
+
+class TestCredScope:
+    def test_parse_groups_and_admincount(self):
+        groups, ac = nxc_plus.parse_scope(LDAP_QUERY_OUT)
+        assert groups == ["Remote Management Users", "Domain Users"]
+        assert ac == 0
+
+    def test_verdicts(self):
+        assert nxc_plus.scope_verdict(["Domain Users"], 0)[1].startswith("plain domain user")
+        m, t = nxc_plus.scope_verdict(["Remote Management Users", "Domain Users"], 0)
+        assert m == "[+]" and "WinRM shell, not admin" in t
+        m, t = nxc_plus.scope_verdict(["Domain Admins", "Domain Users"], 1)
+        assert m == "[!]" and t.startswith("DOMAIN ADMIN")
+        m, t = nxc_plus.scope_verdict(["Domain Users"], 1)
+        assert "nesting" in t
+
+    def test_scope_lines_query_the_dc_per_domain_cred(self, monkeypatch):
+        r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        r.targets = ["192.168.160.147", "10.10.160.146"]
+        r.domain = "oscp.exam"
+        r.log_file = "/dev/null"
+        r.creds = [nxc_plus.Cred("Eric.Wallows", "EricLikesRunning800", nxc_plus.AuthType.PASSWORD),
+                   nxc_plus.Cred("Administrator", "December31", nxc_plus.AuthType.PASSWORD)]
+        Cell = type("Cell", (), {})
+        def cell(status):
+            c = Cell(); c.status = status; return c
+        grid = {"192.168.160.147": {(0, False, "smb"): cell("valid"), (0, False, "winrm"): cell("shell"),
+                                    (1, True, "smb"): cell("admin")},
+                "10.10.160.146": {(0, False, "smb"): cell("valid")}}
+        meta = {"192.168.160.147": {"hostname": "MS01", "is_dc": False},
+                "10.10.160.146": {"hostname": "DC01", "is_dc": True}}
+        cmds = []
+        monkeypatch.setattr(nxc_plus.NxcPlus, "_run_nxc_probe",
+                            lambda self, cmd, tunneled: (cmds.append(cmd) or (LDAP_QUERY_OUT, "", False)))
+        monkeypatch.setattr(nxc_plus.NxcPlus, "_link_tunneled", lambda self, ip: False)
+        lines = []
+        monkeypatch.setattr(nxc_plus, "print_info", lambda m, msg, indent=0: lines.append(f"{m} {msg}"))
+        monkeypatch.setattr(nxc_plus, "_section", lambda *a, **k: lines.append("SECTION " + a[0]))
+        r._print_scopes(grid, meta, "10.10.160.146")
+        # the local-auth-only Administrator is not a domain cred: one query, to the DC, for Eric
+        assert len(cmds) == 1 and cmds[0][:3] == ["nxc", "ldap", "10.10.160.146"] and "--query" in cmds[0]
+        assert any("Eric.Wallows: privileged domain user" in l and "WinRM shell, not admin" in l for l in lines)
+
+    def test_no_dc_says_so(self, monkeypatch):
+        r = nxc_plus.NxcPlus.__new__(nxc_plus.NxcPlus)
+        r.targets = ["192.168.160.147"]; r.creds = [nxc_plus.Cred("e", "p", nxc_plus.AuthType.PASSWORD)]
+        Cell = type("Cell", (), {}); c = Cell(); c.status = "valid"
+        grid = {"192.168.160.147": {(0, False, "smb"): c}}
+        lines = []
+        monkeypatch.setattr(nxc_plus, "print_info", lambda m, msg, indent=0: lines.append(msg))
+        monkeypatch.setattr(nxc_plus, "_section", lambda *a, **k: None)
+        r._print_scopes(grid, {"192.168.160.147": {"hostname": "", "is_dc": False}}, "")
+        assert any("no DC in the target list" in l for l in lines)
