@@ -1400,7 +1400,8 @@ class NxcPlus:
         self.no_calibrate = no_calibrate
         self.deep         = deep                     # --deep: full all-ports everywhere
         self._nmap_depth_explicit = nmap_depth_explicit  # user set --quick/--nmap-top/--ports
-        self._spray_full_on_hit   = False            # set in spray when quick-default is active
+        self._spray_full_on_hit   = False            # (kept for callers) spray no longer upgrades hits to -p-
+        self._spray_nmap_hits_only = False           # spray default: nmap only the hosts a cred landed on
 
         # Set by the lockout pre-flight when the policy forces a 1-attempt-per-
         # account-per-round spray (threshold so low that hitting every open AD
@@ -2746,7 +2747,7 @@ class NxcPlus:
         # per-port hints (zone transfer, SNMP walk, gobuster, ...) still apply.
         recon_ports: list[tuple[int, str, str]] = []
         if (self.nmap and not open_protos and not self.no_port_probe
-                and not self._stop.is_set()):
+                and not self._spray_nmap_hits_only and not self._stop.is_set()):
             try:
                 fut = self._nmap_future_for(target)
                 if show_progress: self._spin_nmap(fut, target)
@@ -2757,7 +2758,7 @@ class NxcPlus:
         # Deep service scan (nmap) runs in the background while the nxc protocol
         # scan happens — reveals web / non-standard ports the probe set misses.
         nmap_future = None
-        if self.nmap and open_protos and not self._stop.is_set():
+        if self.nmap and open_protos and not self._spray_nmap_hits_only and not self._stop.is_set():
             nmap_future = self._nmap_future_for(target)
 
         if not open_protos and not recon_ports:
@@ -2942,17 +2943,18 @@ class NxcPlus:
 
     # ── spray mode ─────────────────────────────────────────────────────
     def _apply_spray_nmap_default(self) -> None:
-        """Spray default: a fast top-N sweep on every host, upgrading only the
-        boxes we get into to the full all-ports scan — a subnet spray doesn't
-        need a deep scan of every box it never logged into. --deep (or an
-        explicit --quick/--nmap-top/--ports) opts out of this split."""
+        """Spray default: nmap ONLY the hosts a credential landed on, and only
+        the top-N ports there - a spray is about where the creds work, not a
+        port census of boxes we never logged into, and a -p- sweep is what
+        kills a pivot tunnel. --deep scans everything everywhere; an explicit
+        --quick / --nmap-top / --ports scans every host at that depth."""
         if self.nmap and not self.deep and not self._nmap_depth_explicit:
             self.nmap_full = False
             self.nmap_top  = NMAP_SPRAY_QUICK_TOP
-            self._spray_full_on_hit = True
+            self._spray_nmap_hits_only = True
             if not self.quiet:
-                print_info("[*]", f"nmap: top {NMAP_SPRAY_QUICK_TOP} on all, full "
-                                  f"65535 only on hosts with a hit  (--deep for all)")
+                print_info("[*]", f"nmap: top {NMAP_SPRAY_QUICK_TOP}, only on hosts with a hit  "
+                                  f"(--quick for every host, --deep for all 65535)")
 
     def _run_spray(self) -> int:
         """Creds-first loop: one credential per round across all targets.
@@ -3067,16 +3069,21 @@ class NxcPlus:
             for i, r in enumerate(results, 1):
                 if self._stop.is_set(): break
                 hit = bool(r.successes or r.guests or r.anon_smb)
-                upgrade = self._spray_full_on_hit and hit
-                tun = self._link_tunneled(r.real_ip or r.target)
-                scope = (f"top {self.nmap_top} ports (hit host, tunnel: no -p-)" if upgrade and tun and not self.deep
-                         else "all 65535 ports (hit host)" if upgrade else base_scope)
+                hits_only = self._spray_nmap_hits_only
+                if hits_only and not hit:
+                    # no credential landed here: no scan (the pre-probe's open
+                    # nxc ports are all the report shows for this host)
+                    with self._progress_lock:
+                        self._scan_done = i
+                        self._redraw()
+                    continue
+                scope = f"top {self.nmap_top} ports (hit host)" if hits_only else base_scope
                 with self._progress_lock:
                     self._phase = f"nmap {r.real_ip or r.target} · {scope} · this is the slow part"
                     self._redraw()
-                if upgrade:
-                    # we got into this box — scan every port, not just the top-N
-                    try: r.nmap_ports = self._nmap_scan(r.real_ip or r.target, full=True)
+                if hits_only:
+                    # a cred works here: the bounded top-N service scan, never -p-
+                    try: r.nmap_ports = self._nmap_scan(r.real_ip or r.target, full=False)
                     except Exception: pass
                 else:
                     fut = self._nmap_futures.get(r.target)
@@ -4437,8 +4444,8 @@ def parse_args() -> argparse.Namespace:
              "everywhere. Faster, and it misses things.")
     recon.add_argument("--deep", action="store_true",
         help=f"Full all-65535-port nmap on every host from the start. Spray "
-             f"otherwise sweeps top {NMAP_SPRAY_QUICK_TOP} on all hosts and only "
-             f"goes full on hosts where a credential landed.")
+             f"otherwise scans nothing on hosts without a hit and the top "
+             f"{NMAP_SPRAY_QUICK_TOP} ports on hosts where a credential landed.")
     recon.add_argument("--full", action="store_true", help=argparse.SUPPRESS)   # alias for --deep
     recon.add_argument("--nmap-top", type=int, default=None, metavar="N",
         help="Scan only the top-N TCP ports (implies --quick). Default off: full scan.")

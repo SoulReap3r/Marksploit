@@ -1231,32 +1231,52 @@ class TestSprayNmapDepth:
         r.nmap_full = True
         r.nmap_top = 1000
         r._spray_full_on_hit = False
+        r._spray_nmap_hits_only = False
         r.quiet = quiet
         return r
 
-    def test_default_spray_uses_quick_top_and_upgrades_hits(self):
+    def test_default_spray_scans_only_hit_hosts_at_top_5000(self):
         r = self._runner()
         r._apply_spray_nmap_default()
         assert r.nmap_full is False
         assert r.nmap_top == nxc_plus.NMAP_SPRAY_QUICK_TOP == 5000
-        assert r._spray_full_on_hit is True
+        assert r._spray_nmap_hits_only is True
+        assert r._spray_full_on_hit is False   # a hit never upgrades to -p- any more
 
     def test_deep_keeps_full_everywhere(self):
         r = self._runner(deep=True)
         r._apply_spray_nmap_default()
         assert r.nmap_full is True          # untouched
-        assert r._spray_full_on_hit is False
+        assert r._spray_nmap_hits_only is False
 
-    def test_explicit_depth_opts_out(self):
+    def test_explicit_depth_scans_every_host(self):
         r = self._runner(explicit=True)     # user passed --quick / --nmap-top / --ports
         r._apply_spray_nmap_default()
-        assert r._spray_full_on_hit is False
+        assert r._spray_nmap_hits_only is False
         assert r.nmap_top == 1000           # their choice kept
 
     def test_no_nmap_noop(self):
         r = self._runner(nmap=False)
         r._apply_spray_nmap_default()
-        assert r._spray_full_on_hit is False
+        assert r._spray_nmap_hits_only is False
+
+    def test_hit_host_scan_is_bounded_not_full(self, monkeypatch):
+        """full=False keeps top-N even on a direct link, where full=None would
+        upgrade to -p-."""
+        r = self._runner()
+        r._apply_spray_nmap_default()
+        r.nmap_portlist = ""
+        r.force_tunnel = False
+        r.nmap_rate = 5000
+        r.nmap_timeout = 300
+        seen = {}
+        monkeypatch.setattr(nxc_plus.NxcPlus, "_link_tunneled", lambda self, ip: False)
+        def fake_run(cmd, timeout):
+            seen.setdefault("cmds", []).append(cmd); return ("", "", False)
+        monkeypatch.setattr(nxc_plus.NxcPlus, "_run_proc", lambda self, cmd, to: fake_run(cmd, to))
+        r._nmap_scan("10.0.0.5", full=False)
+        first = seen["cmds"][0]
+        assert "-p-" not in first and "--top-ports" in first and "5000" in first
 
     def test_deep_and_full_flags_parsed(self):
         assert _parse(["-t", "10.0.0.1", "--deep"]).deep is True
