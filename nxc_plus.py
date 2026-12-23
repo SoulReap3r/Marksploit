@@ -3550,7 +3550,7 @@ class NxcPlus:
         return bool(cells) and all(c.status == "na" for c in cells) and not meta[host]["hostname"]
 
     def _matrix_decision(self, grid, meta, protos):
-        if not self.domain and getattr(self, "_seen_domain", ""):
+        if not getattr(self, "domain", "") and getattr(self, "_seen_domain", ""):
             self.domain = self._seen_domain      # from the hosts' banners: the leads need it spelled out
         silent = [h for h in self.targets if self._matrix_host_silent(grid, meta, h)]
         if silent and len(silent) == len(self.targets):
